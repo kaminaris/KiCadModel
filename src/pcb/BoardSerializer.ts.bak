@@ -1,0 +1,224 @@
+/**
+ * BoardSerializer — TS port of the write side of pcbnew/pcb_io_kicad_sexpr.cpp.
+ * Emits a Board as KiCad S-expression text (mm, tab-indented), matching the
+ * field order / formatting KiCad's `format(...)` methods produce so a saved
+ * file round-trips and opens in real KiCad.
+ *
+ * Values are converted IU → mm here (via pcbIuScale), the inverse of
+ * BoardBuilder's mm→IU.
+ */
+import { Board } from './Board';
+import { Footprint, FpField } from './Footprint';
+import { Pad } from './Pad';
+import { PAD_SHAPE, PAD_ATTRIB, PAD_DRILL_SHAPE, ZONE_CONNECTION } from './Padstack';
+import { Track, Via, ViaType } from './Track';
+import { Zone, ZONE_FILL_MODE } from './Zone';
+import { iuToMM, pcbIuScale } from '../core/IuScale';
+import { PcbLayerId } from '../core/types';
+
+function indent(n: number): string {
+	return '\t'.repeat(n);
+}
+
+/** Format an mm number like KiCad (trailing zeros trimmed). */
+function mm(value: number): string {
+	return value.toFixed(12).replace(/\.?0+$/, '') || '0';
+}
+
+function quoted(s: string): string {
+	return `"${ s }"`;
+}
+
+const LAYER_NAME: Record<number, string> = {
+	[PcbLayerId.F_Cu]: 'F.Cu', [PcbLayerId.B_Cu]: 'B.Cu', [PcbLayerId.In1_Cu]: 'In1.Cu',
+	[PcbLayerId.In2_Cu]: 'In2.Cu', [PcbLayerId.In3_Cu]: 'In3.Cu', [PcbLayerId.In4_Cu]: 'In4.Cu',
+	[PcbLayerId.In5_Cu]: 'In5.Cu', [PcbLayerId.In6_Cu]: 'In6.Cu', [PcbLayerId.In7_Cu]: 'In7.Cu',
+	[PcbLayerId.In8_Cu]: 'In8.Cu', [PcbLayerId.In9_Cu]: 'In9.Cu', [PcbLayerId.In10_Cu]: 'In10.Cu',
+	[PcbLayerId.F_Mask]: 'F.Mask', [PcbLayerId.B_Mask]: 'B.Mask',
+	[PcbLayerId.F_SilkS]: 'F.SilkS', [PcbLayerId.B_SilkS]: 'B.SilkS',
+	[PcbLayerId.F_Adhes]: 'F.Adhes', [PcbLayerId.B_Adhes]: 'B.Adhes',
+	[PcbLayerId.F_Paste]: 'F.Paste', [PcbLayerId.B_Paste]: 'B.Paste',
+	[PcbLayerId.Dwgs_User]: 'Dwgs.User', [PcbLayerId.Cmts_User]: 'Cmts.User',
+	[PcbLayerId.Eco1_User]: 'Eco1.User', [PcbLayerId.Eco2_User]: 'Eco2.User',
+	[PcbLayerId.Edge_Cuts]: 'Edge.Cuts', [PcbLayerId.Margin]: 'Margin',
+	[PcbLayerId.F_CrtYd]: 'F.CrtYd', [PcbLayerId.B_CrtYd]: 'B.CrtYd',
+	[PcbLayerId.F_Fab]: 'F.Fab', [PcbLayerId.B_Fab]: 'B.Fab',
+	[PcbLayerId.User_1]: 'User.1', [PcbLayerId.User_2]: 'User.2', [PcbLayerId.User_3]: 'User.3', [PcbLayerId.User_4]: 'User.4',
+};
+
+function layerName(id: PcbLayerId): string {
+	return LAYER_NAME[id] ?? String(id);
+}
+
+/** IU → mm formatted string. */
+const M = (iu: number): string => mm(iuToMM(pcbIuScale, iu));
+
+export class BoardSerializer {
+	serialize(board: Board): string {
+		const lines: string[] = [];
+		lines.push(`(kicad_pcb`);
+		lines.push(`\t(version 20241229)`);
+		lines.push(`\t(generator ${ quoted(board.generator || 'pcbnew') })`);
+		lines.push(`\t(generator_version ${ quoted('9.0') })`);
+		lines.push(indent(1) + `(general`);
+		lines.push(indent(2) + `(thickness ${ M(board.designSettings.boardThickness) })`);
+		lines.push(indent(2) + `(legacy_teardrops no)`);
+		lines.push(indent(1) + `)`);
+		lines.push(`\t(paper ${ quoted(board.paper.paper) })`);
+		this.writeLayers(board, lines);
+		this.writeNets(board, lines);
+
+		for (const fp of board.footprints) this.writeFootprint(fp, lines);
+		for (const t of board.tracks) this.writeTrack(t, lines);
+		for (const v of board.vias) this.writeVia(v, lines);
+		for (const z of board.zones) this.writeZone(z, lines);
+
+		lines.push(`)`);
+		return lines.join('\n') + '\n';
+	}
+
+	private writeLayers(board: Board, lines: string[]): void {
+		lines.push(`\t(layers`);
+		const copper = board.designSettings.copperLayers();
+		const ordered: PcbLayerId[] = [
+			...copper,
+			PcbLayerId.F_Adhes, PcbLayerId.B_Adhes, PcbLayerId.F_Paste, PcbLayerId.B_Paste,
+			PcbLayerId.F_SilkS, PcbLayerId.B_SilkS, PcbLayerId.F_Mask, PcbLayerId.B_Mask,
+			PcbLayerId.Dwgs_User, PcbLayerId.Cmts_User, PcbLayerId.Eco1_User, PcbLayerId.Eco2_User,
+			PcbLayerId.Edge_Cuts, PcbLayerId.Margin, PcbLayerId.B_CrtYd, PcbLayerId.F_CrtYd,
+			PcbLayerId.B_Fab, PcbLayerId.F_Fab,
+		];
+		for (const id of ordered) {
+			const def = board.designSettings.layers.get(id);
+			if (!def) continue;
+			const typeStr = def.name.endsWith('.Cu') ? 'signal' : 'user';
+			const alias = def.userName ? ` ${ quoted(def.userName) }` : '';
+			lines.push(`\t\t(${ def.number } ${ quoted(def.name) } ${ typeStr }${ alias })`);
+		}
+		lines.push(`\t)`);
+	}
+
+	private writeNets(board: Board, lines: string[]): void {
+		for (const net of board.netInfo.all()) {
+			lines.push(`\t(net ${ net.netCode } ${ quoted(net.netName) })`);
+		}
+	}
+
+	private writeFootprint(fp: Footprint, lines: string[]): void {
+		const libName = fp.footprintName || fp.libName || 'lib:footprint';
+		lines.push(`\t(footprint ${ quoted(libName) }`);
+		lines.push(`\t\t(layer ${ quoted(layerName(fp.getLayer())) })`);
+		lines.push(`\t\t(uuid ${ quoted(fp.uuid.asString()) })`);
+		const t = fp.transform.translate;
+		const rot = fp.transform.rotateDegrees;
+		lines.push(`\t\t(at ${ M(t.x) } ${ M(t.y) }${ rot ? ` ${ mm(rot) }` : '' })`);
+		for (const field of fp.fields) this.writeField(field, lines);
+		for (const pad of fp.pads) this.writePad(pad, lines);
+		lines.push(`\t)`);
+	}
+
+	private writeField(field: FpField, lines: string[]): void {
+		lines.push(`\t\t(property ${ quoted(field.name) } ${ quoted(field.text) }`);
+		lines.push(`\t\t\t(at ${ M(field.pos0.x) } ${ M(field.pos0.y) }${ field.orientationDegrees ? ` ${ mm(field.orientationDegrees) }` : '' })`);
+		lines.push(`\t\t\t(layer ${ quoted(layerName(field.layer)) })`);
+		if (field.hide) lines.push(`\t\t\t(hide yes)`);
+		lines.push(`\t\t\t(effects (font (size ${ M(field.fontSize.x) } ${ M(field.fontSize.y) })(thickness ${ M(field.fontThickness) })))`);
+		lines.push(`\t\t)`);
+	}
+
+	private writePad(pad: Pad, lines: string[]): void {
+		const attrStr: Record<PAD_ATTRIB, string> = {
+			[PAD_ATTRIB.PTH]: 'thru_hole', [PAD_ATTRIB.SMD]: 'smd', [PAD_ATTRIB.CONNECT]: 'connect',
+			[PAD_ATTRIB.NPTH]: 'np_thru_hole', [PAD_ATTRIB.HEATSINK]: 'heatsink', [PAD_ATTRIB.PRESSFIT]: 'pressfit',
+		};
+		const shapeStr: Record<PAD_SHAPE, string> = {
+			[PAD_SHAPE.CIRCLE]: 'circle', [PAD_SHAPE.RECTANGLE]: 'rect', [PAD_SHAPE.OVAL]: 'oval',
+			[PAD_SHAPE.TRAPEZOID]: 'trapezoid', [PAD_SHAPE.CHAMFERED_RECT]: 'roundrect',
+			[PAD_SHAPE.ROUNDRECT]: 'roundrect', [PAD_SHAPE.CUSTOM]: 'custom',
+		};
+		lines.push(`\t\t(pad ${ quoted(pad.number) } ${ attrStr[pad.attribute] ?? 'smd' } ${ shapeStr[pad.padstack.anchorShape] ?? 'circle' }`);
+		lines.push(`\t\t\t(at ${ M(pad.pos0.x) } ${ M(pad.pos0.y) }${ pad.orientationDegrees ? ` ${ mm(pad.orientationDegrees) }` : '' })`);
+		lines.push(`\t\t\t(size ${ M(pad.padstack.anchorSize.x) } ${ M(pad.padstack.anchorSize.y) })`);
+		if (pad.drillSize.x > 0 || pad.drillSize.y > 0) {
+			const oval = pad.drillShape === PAD_DRILL_SHAPE.OBLONG ? ' oval' : '';
+			const y = pad.drillSize.y && pad.drillSize.y !== pad.drillSize.x ? ` ${ M(pad.drillSize.y) }` : '';
+			lines.push(`\t\t\t(drill${ oval } ${ M(pad.drillSize.x) }${ y })`);
+		}
+		const layers = pad.padstack.layerSet().seq();
+		lines.push(`\t\t\t(layers${ layers.map(l => ` ${ quoted(layerName(l)) }`).join('') })`);
+		if (pad.zoneConnectionOverride !== null && pad.zoneConnectionOverride !== ZONE_CONNECTION.INHERIT) {
+			const zc = pad.zoneConnectionOverride;
+			const val = zc === ZONE_CONNECTION.NONE ? 0 : zc === ZONE_CONNECTION.THERMAL ? 3 : zc === ZONE_CONNECTION.THT_THERMAL ? 2 : 1;
+			lines.push(`\t\t\t(zone_connect ${ val })`);
+		}
+		if (pad.netInfoRef && pad.netInfoRef.netCode > 1) {
+			lines.push(`\t\t\t(net ${ pad.netInfoRef.netCode }${ pad.netInfoRef.netName ? ` ${ quoted(pad.netInfoRef.netName) }` : '' })`);
+		}
+		lines.push(`\t\t\t(uuid ${ quoted(pad.uuid.asString()) })`);
+		lines.push(`\t\t)`);
+	}
+
+	private writeTrack(track: Track, lines: string[]): void {
+		lines.push(`\t(segment`);
+		lines.push(`\t\t(start ${ M(track.start.x) } ${ M(track.start.y) })`);
+		lines.push(`\t\t(end ${ M(track.end.x) } ${ M(track.end.y) })`);
+		lines.push(`\t\t(width ${ M(track.width) })`);
+		lines.push(`\t\t(layer ${ quoted(layerName(track.getLayer())) })`);
+		const code = track.getNetCode();
+		lines.push(`\t\t(net ${ code }${ track.getNetname() ? ` ${ quoted(track.getNetname()) }` : '' })`);
+		lines.push(`\t\t(uuid ${ quoted(track.uuid.asString()) })`);
+		lines.push(`\t)`);
+	}
+
+	private writeVia(via: Via, lines: string[]): void {
+		lines.push(`\t(via`);
+		const typeStr = via.viaType === ViaType.BLIND ? 'blind' : via.viaType === ViaType.BURIED ? 'buried' : via.viaType === ViaType.MICRO ? 'micro' : '';
+		if (typeStr) lines.push(`\t\t${ typeStr }`);
+		lines.push(`\t\t(at ${ M(via.start.x) } ${ M(via.start.y) })`);
+		lines.push(`\t\t(size ${ M(via.width) })`);
+		lines.push(`\t\t(drill ${ M(via.drill) })`);
+		lines.push(`\t\t(layers ${ quoted(layerName(via.topLayer)) } ${ quoted(layerName(via.bottomLayer)) })`);
+		const code = via.getNetCode();
+		lines.push(`\t\t(net ${ code }${ via.getNetname() ? ` ${ quoted(via.getNetname()) }` : '' })`);
+		lines.push(`\t\t(uuid ${ quoted(via.uuid.asString()) })`);
+		lines.push(`\t)`);
+	}
+
+	private writeZone(zone: Zone, lines: string[]): void {
+		lines.push(`\t(zone`);
+		const netCode = zone.getNetCode();
+		if (netCode > 0) lines.push(`\t\t(net ${ netCode })`);
+		lines.push(`\t\t(net_name ${ quoted(zone.getNetname() || '') })`);
+		lines.push(`\t\t(layer ${ quoted(layerName(zone.layerSetInternal.seq()[0] ?? PcbLayerId.F_Cu)) })`);
+		lines.push(`\t\t(uuid ${ quoted(zone.uuid.asString()) })`);
+		lines.push(`\t\t(hatch edge ${ M(0.5 * 1e6) })`);
+		if (zone.priority) lines.push(`\t\t(priority ${ zone.priority })`);
+		const conn = zone.padConnection === ZONE_CONNECTION.THERMAL ? 'thermal' : zone.padConnection === ZONE_CONNECTION.NONE ? 'no' : zone.padConnection === ZONE_CONNECTION.THT_THERMAL ? 'thru_hole_only' : 'yes';
+		lines.push(`\t\t(connect_pads ${ conn }`);
+		if (zone.localClearance) lines.push(`\t\t\t(clearance ${ M(zone.localClearance) })`);
+		lines.push(`\t\t)`);
+		lines.push(`\t\t(min_thickness ${ M(zone.minThickness) })`);
+		lines.push(`\t\t(filled_areas_thickness no)`);
+		lines.push(`\t\t(fill yes`);
+		lines.push(`\t\t\t(thermal_gap 0.5)`);
+		lines.push(`\t\t\t(thermal_bridge_width 0.5)`);
+		lines.push(`\t\t)`);
+		lines.push(`\t\t(polygon`);
+		lines.push(`\t\t\t(pts`);
+		let buf = '';
+		for (const p of zone.outline) {
+			const entry = ` (xy ${ M(p.x) } ${ M(p.y) })`;
+			if ((buf.trimStart().length + entry.length) > 150) {
+				lines.push(`\t\t\t\t${ buf.trimStart() }`);
+				buf = entry;
+			}
+			else {
+				buf += entry;
+			}
+		}
+		if (buf) lines.push(`\t\t\t\t${ buf.trimStart() }`);
+		lines.push(`\t\t\t)`);
+		lines.push(`\t\t)`);
+		lines.push(`\t)`);
+	}
+}

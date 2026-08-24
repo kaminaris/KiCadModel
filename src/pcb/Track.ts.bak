@@ -1,0 +1,115 @@
+/**
+ * Track / Via — TS port of KiCad's PCB_TRACK / PCB_VIA (pcbnew/pcb_track.h).
+ * A segment on a copper layer between two points, optionally a via of a given
+ * drill/layers. A track carries a net (BoardConnectedItem).
+ */
+import { BoardConnectedItem } from './BoardConnectedItem';
+import { KicadT, PcbLayerId } from '../core/types';
+import { KicadUuid } from '../core/KicadUuid';
+import { Vec2i } from '../core/Vec2i';
+import { Box2i } from '../core/Box2i';
+import { EdaItem } from '../core/EdaItem';
+
+export const enum ViaType {
+	THROUGH = 0,
+	BLIND = 1,
+	BURIED = 2,
+	MICRO = 3,
+	WITHERASABLE = 4,
+}
+
+export class Track extends BoardConnectedItem {
+	start: Vec2i = new Vec2i();
+	end: Vec2i = new Vec2i();
+	width = 0;
+
+	constructor(parent: EdaItem | null = null, uuid?: KicadUuid, type = KicadT.PCB_TRACE_T) {
+		super(type, parent, PcbLayerId.F_Cu, uuid);
+	}
+
+	getStart(): Vec2i { return this.start; }
+	getEnd(): Vec2i { return this.end; }
+	setStart(v: Vec2i): void { this.start = v; }
+	setEnd(v: Vec2i): void { this.end = v; }
+	getWidth(): number { return this.width; }
+	setWidth(w: number): void { this.width = w; }
+
+	getPosition(): Vec2i {
+		return this.start.clone();
+	}
+
+	setPosition(v: Vec2i): void {
+		this.start = v.clone();
+	}
+
+	getFocusPosition(): Vec2i {
+		return new Vec2i(
+			Math.round((this.start.x + this.end.x) / 2),
+			Math.round((this.start.y + this.end.y) / 2),
+		);
+	}
+
+	getBoundingBox(): Box2i {
+		const w2 = Math.round(this.width / 2);
+		const minX = Math.min(this.start.x, this.end.x) - w2;
+		const maxX = Math.max(this.start.x, this.end.x) + w2;
+		const minY = Math.min(this.start.y, this.end.y) - w2;
+		const maxY = Math.max(this.start.y, this.end.y) + w2;
+		return new Box2i(minX, minY, maxX - minX, maxY - minY);
+	}
+
+	getLength(): number {
+		return Math.hypot(this.end.x - this.start.x, this.end.y - this.start.y);
+	}
+
+	move(a: Vec2i): void {
+		this.start = this.start.add(a);
+		this.end = this.end.add(a);
+	}
+
+	flip(_m: Vec2i, _lr: boolean): void {
+		this.setLayer(this.getLayer() === PcbLayerId.F_Cu ? PcbLayerId.B_Cu : PcbLayerId.F_Cu);
+	}
+
+	clone(): Track {
+		const t = new Track(this.parent, this.uuid);
+		t.start = this.start.clone();
+		t.end = this.end.clone();
+		t.width = this.width;
+		t.setLayer(this.getLayer());
+		t.setNet(this.getNet());
+		return t;
+	}
+}
+
+/** A via is a track whose start == end, carrying drill + via type + layers. */
+export class Via extends Track {
+	drill = 0;
+	viaType: ViaType = ViaType.THROUGH;
+	/** Span layers: top/bottom via layer ids (KiCad's via layer pair). */
+	topLayer: PcbLayerId = PcbLayerId.F_Cu;
+	bottomLayer: PcbLayerId = PcbLayerId.B_Cu;
+
+	constructor(parent: EdaItem | null = null, uuid?: KicadUuid) {
+		super(parent, uuid, KicadT.PCB_VIA_T);
+	}
+
+	getDrill(): number { return this.drill; }
+	setDrill(d: number): void { this.drill = d; }
+	getViaType(): ViaType { return this.viaType; }
+	setViaType(t: ViaType): void { this.viaType = t; }
+
+	override clone(): Via {
+		const v = new Via(this.parent, this.uuid);
+		v.start = this.start.clone();
+		v.end = this.end.clone();
+		v.width = this.width;
+		v.drill = this.drill;
+		v.viaType = this.viaType;
+		v.topLayer = this.topLayer;
+		v.bottomLayer = this.bottomLayer;
+		v.setLayer(this.getLayer());
+		v.setNet(this.getNet());
+		return v;
+	}
+}
