@@ -18,10 +18,25 @@ const LAYER_NAME: Record<number, string> = {
 	[PcbLayerId.Eco1_User]: 'Eco1.User', [PcbLayerId.Eco2_User]: 'Eco2.User',
 	[PcbLayerId.Edge_Cuts]: 'Edge.Cuts', [PcbLayerId.Margin]: 'Margin',
 	[PcbLayerId.F_CrtYd]: 'F.CrtYd', [PcbLayerId.B_CrtYd]: 'B.CrtYd',
-	[PcbLayerId.F_Fab]: 'F.Fab', [PcbLayerId.B_Fab]: 'B.Fab',
+	[PcbLayerId.F_Fab]: 'F.Fab', [PcbLayerId.B_Fab]: 'B.Fab', [PcbLayerId.Rescue]: 'Rescue',
 	[PcbLayerId.User_1]: 'User.1', [PcbLayerId.User_2]: 'User.2', [PcbLayerId.User_3]: 'User.3', [PcbLayerId.User_4]: 'User.4',
+	[PcbLayerId.User_5]: 'User.5', [PcbLayerId.User_6]: 'User.6', [PcbLayerId.User_7]: 'User.7', [PcbLayerId.User_8]: 'User.8',
+	[PcbLayerId.User_9]: 'User.9', [PcbLayerId.User_10]: 'User.10',
 };
 
 export function layerNameFromId(id: PcbLayerId): string {
 	return LAYER_NAME[id] ?? String(id);
+}
+
+export function layerIdFromName(name: string): PcbLayerId {
+	for (const [id, candidate] of Object.entries(LAYER_NAME)) {
+		if (candidate === name) return Number(id) as PcbLayerId;
+	}
+	return PcbLayerId.UNDEFINED;
+}
+
+/** Every real, named layer id — used for wildcard layer-name matching
+ *  (e.g. a `.kicad_dru` rule's `(layer "*.Cu")`). */
+export function allNamedLayerIds(): readonly PcbLayerId[] {
+	return Object.keys(LAYER_NAME).map(id => Number(id) as PcbLayerId);
 }

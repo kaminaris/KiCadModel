@@ -9,7 +9,7 @@ import { KicadUuid } from '../core/KicadUuid';
 import { Vec2i } from '../core/Vec2i';
 import { Box2i } from '../core/Box2i';
 import { EdaItem } from '../core/EdaItem';
-import { iuToMM, pcbIuScale } from '../core/IuScale';
+import { iuToMM, mmToIU, pcbIuScale } from '../core/IuScale';
 import { layerNameFromId } from './layerNames';
 
 export const enum ViaType {
@@ -100,6 +100,59 @@ export class Track extends BoardConnectedItem {
 	}
 }
 
+/** Curved copper track — direct port of PCB_ARC. */
+export class TrackArc extends Track {
+	mid: Vec2i = new Vec2i();
+
+	constructor(parent: EdaItem | null = null, uuid?: KicadUuid) {
+		super(parent, uuid, KicadT.PCB_ARC_T);
+	}
+
+	getStartMidEnd(): { start: { x: number; y: number }; mid: { x: number; y: number }; end: { x: number; y: number } } {
+		return {
+			start: { x: iuToMM(pcbIuScale, this.start.x), y: iuToMM(pcbIuScale, this.start.y) },
+			mid: { x: iuToMM(pcbIuScale, this.mid.x), y: iuToMM(pcbIuScale, this.mid.y) },
+			end: { x: iuToMM(pcbIuScale, this.end.x), y: iuToMM(pcbIuScale, this.end.y) },
+		};
+	}
+
+	setStartMidEnd(sx: number, sy: number, mx: number, my: number, ex: number, ey: number): void {
+		this.start = new Vec2i(mmToIU(pcbIuScale, sx), mmToIU(pcbIuScale, sy));
+		this.mid = new Vec2i(mmToIU(pcbIuScale, mx), mmToIU(pcbIuScale, my));
+		this.end = new Vec2i(mmToIU(pcbIuScale, ex), mmToIU(pcbIuScale, ey));
+	}
+
+	getArcCenterRadiusAngles(): { centerX: number; centerY: number; radius: number; startAngle: number; endAngle: number } {
+		const { start, mid, end } = this.getStartMidEnd();
+		const ax = start.x, ay = start.y, bx = mid.x, by = mid.y, cx = end.x, cy = end.y;
+		const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+		if (Math.abs(d) < 1e-10) throw new Error('Points are collinear, cannot form an arc');
+		const centerX = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d;
+		const centerY = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d;
+		const radius = Math.hypot(ax - centerX, ay - centerY);
+		const a0 = Math.atan2(ay - centerY, ax - centerX), am = Math.atan2(by - centerY, bx - centerX), a1 = Math.atan2(cy - centerY, cx - centerX);
+		const forward = (from: number, to: number) => ((to - from) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+		return forward(a0, am) < forward(a0, a1)
+			? { centerX, centerY, radius, startAngle: a0, endAngle: a0 + forward(a0, a1) }
+			: { centerX, centerY, radius, startAngle: a1, endAngle: a1 + Math.PI * 2 - forward(a0, a1) };
+	}
+
+	override setPosition(v: Vec2i): void {
+		const delta = v.sub(this.start);
+		this.start = this.start.add(delta); this.mid = this.mid.add(delta); this.end = this.end.add(delta);
+	}
+	override move(v: Vec2i): void { this.setPosition(this.start.add(v)); }
+	override getBoundingBox(): Box2i {
+		return Box2i.fromPoints([this.start, this.mid, this.end]).inflate(Math.ceil(this.width / 2));
+	}
+	override clone(): TrackArc {
+		const arc = new TrackArc(this.parent, this.uuid);
+		arc.start = this.start.clone(); arc.mid = this.mid.clone(); arc.end = this.end.clone();
+		arc.width = this.width; arc.setLayer(this.getLayerId()); arc.setNet(this.getNet());
+		return arc;
+	}
+}
+
 /** A via is a track whose start == end, carrying drill + via type + layers. */
 export class Via extends Track {
 	drill = 0;
@@ -120,6 +173,10 @@ export class Via extends Track {
 	// --- painter-compat accessors (mm) ---------------------------------------
 	getOrigin(): { x: number; y: number; rotation: number } {
 		return { x: iuToMM(pcbIuScale, this.start.x), y: iuToMM(pcbIuScale, this.start.y), rotation: 0 };
+	}
+	setOrigin(x: number, y: number): void {
+		this.start = new Vec2i(mmToIU(pcbIuScale, x), mmToIU(pcbIuScale, y));
+		this.end = this.start.clone();
 	}
 	getSize(): { width: number; height: number } {
 		return { width: iuToMM(pcbIuScale, this.width), height: iuToMM(pcbIuScale, this.width) };

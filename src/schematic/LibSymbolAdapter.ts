@@ -15,7 +15,8 @@ import type { Schematic } from './Schematic';
 import { LibSymbol } from './LibSymbol';
 import { SchShape, SchShapeType } from './SchShape';
 import { SchPin } from './SchPin';
-import { SchField } from './SchText';
+import { SchText } from './SchText';
+import { iuToMM, schIuScale } from '../core/IuScale';
 
 export interface PainterTextItem {
 	value: string;
@@ -61,37 +62,75 @@ function libSymbolAdapter(sym: LibSymbol): unknown {
 	};
 }
 
-/** Per-unit sub-symbol proxies (unit 0 = shared; plus units 1..unitCount). */
+/** One proxy per (unit, bodyStyle) PAIR actually present — matching real
+ *  KiCad's own structure exactly (each `(symbol "Name_U_B" ...)` sub-element
+ *  in the file IS one such pair; `deconstructSymbolName()`'s result is what
+ *  `relevantSubUnits()` filters on for BOTH axes independently, mirroring
+ *  `SCH_PAINTER::draw(LIB_SYMBOL*, ...)`'s own per-item filter in
+ *  sch_painter.cpp: `unit === 0 || unit === aUnit` AND `bodyStyle === 0 ||
+ *  bodyStyle === aBodyStyle`, 0 meaning "common to every unit/style").
+ *  Previously ONE proxy per unit number merged every body style's shapes
+ *  together unconditionally — correct for the "no alternate style" majority
+ *  case, but double-painted every unit that genuinely has distinct content
+ *  in more than one body style (real example: Power_Protection:ESD224DQA). */
 function subUnits(sym: LibSymbol): unknown[] {
-	const units = new Set<number>([0, ...sym.pins.map(p => p.unit), ...sym.drawings.map(d => d.unit)]);
-	const list: number[] = [];
-	for (const u of units) if (u !== 0) list.push(u);
-	list.sort((a, b) => a - b);
-	const out: unknown[] = [];
-	// unit 0 (shared) first so shared geometry paints before per-unit geometry
-	out.push(subUnitProxy(sym, 0));
-	for (const u of list) out.push(subUnitProxy(sym, u));
-	if (out.length > 0 && list.length === 0) { /* only shared */ }
-	return out;
+	const pairs = new Set<string>(['0_0']);
+	// Pins have no bodyStyle of their own in this model (SchPin doesn't track
+	// it — matches real KiCad, a pin is normally shared across body styles);
+	// they're conventionally attached to the bodyStyle-1 proxy for their unit
+	// (same convention writeLibSymbol() uses on save, confirmed against a
+	// real file: `power:GND`'s one pin lives in `(symbol "GND_1_1" ...)`).
+	// Bucketing them under bodyStyle 0 like drawings would return the SAME
+	// pins from every body-style proxy of that unit once findChildrenByClass
+	// stopped merging bodystyles together — doubling every pin.
+	for (const p of sym.pins) pairs.add(`${ p.unit || 0 }_1`);
+	for (const d of sym.drawings) pairs.add(`${ d.unit || 0 }_0`);
+	for (const t of sym.bodyText) pairs.add(`${ t.unit || 0 }_0`);
+	for (const [bodyStyle, list] of sym.bodyStyleDrawings) for (const d of list) pairs.add(`${ d.unit || 0 }_${ bodyStyle }`);
+	for (const [bodyStyle, list] of sym.bodyStyleText) for (const t of list) pairs.add(`${ t.unit || 0 }_${ bodyStyle }`);
+	const parsed = [...pairs].map(key => {
+		const [unit, bodyStyle] = key.split('_').map(Number) as [number, number];
+		return { unit, bodyStyle };
+	});
+	// unit 0 first (shared geometry paints before per-unit geometry), then by
+	// unit, then by body style.
+	parsed.sort((a, b) => a.unit - b.unit || a.bodyStyle - b.bodyStyle);
+	return parsed.map(({ unit, bodyStyle }) => subUnitProxy(sym, unit, bodyStyle));
 }
 
-function subUnitProxy(sym: LibSymbol, unit: number): unknown {
+function subUnitProxy(sym: LibSymbol, unit: number, bodyStyle: number): unknown {
 	return {
-		deconstructSymbolName: (): { unit: number; deMorgan: number } => ({ unit, deMorgan: 1 }),
+		deconstructSymbolName: (): { unit: number; deMorgan: number } => ({ unit, deMorgan: bodyStyle }),
 		findChildrenByClass: (cls: any): unknown[] => {
 			const kind = classNameOf(cls);
-			// Return the shapes/pins that the painter's builder consumes, each
-			// carrying the mm accessors it expects.
+			// Return the shapes/pins/text that the painter's builder consumes,
+			// each carrying the mm accessors it expects. Only this ONE
+			// (unit, bodyStyle) pair's own content — relevantSubUnits() already
+			// decided which pairs are relevant for the placed instance.
 			const items: unknown[] = [];
 			if (kind === 'rect' || kind === 'circle' || kind === 'arc' || kind === 'polyline' || kind === 'bezier') {
-				for (const d of sym.drawings) {
-					if (d.unit !== 0 && d.unit !== unit) continue;
-					const dk = shapeKindName(d.shapeKind);
-					if (dk === kind) items.push(d);
+				const source = bodyStyle === 0 ? sym.drawings : (sym.bodyStyleDrawings.get(bodyStyle) ?? []);
+				for (const d of source) {
+					if (d.unit !== unit) continue;
+					if (shapeKindName(d.shapeKind) === kind) items.push(d);
 				}
 			} else if (kind === 'text') {
-				for (const f of sym.fields) items.push(fieldTextAdapter(f));
+				// Symbol-BODY text graphics (gate markings like "&"/"≥1", pin-
+				// count labels) — NOT Reference/Value/etc property fields
+				// (those render separately via SchematicSymbol.getVisibleProperties()).
+				// Previously this branch returned sym.fields instead — the
+				// wrong data source entirely, and body text wasn't modeled at
+				// all yet, so it always came back empty regardless.
+				const source = bodyStyle === 0 ? sym.bodyText : (sym.bodyStyleText.get(bodyStyle) ?? []);
+				for (const t of source) {
+					if (t.unit !== unit) continue;
+					items.push(bodyTextAdapter(t));
+				}
 			} else if (kind === 'pin') {
+				// Only the bodyStyle-1 proxy for this unit returns pins (see
+				// subUnits()'s own comment) — every OTHER body-style proxy of
+				// the same unit would otherwise return the identical pins too.
+				if (bodyStyle !== 1) return items;
 				for (const p of sym.pins) {
 					if (p.unit !== 0 && p.unit !== unit) continue;
 					items.push(p);
@@ -127,13 +166,18 @@ function shapeKindName(k: SchShapeType): string {
 	}
 }
 
-/** Wrap a model field as a painter text item (symbol body `text` = field). */
-function fieldTextAdapter(f: SchField): PainterTextItem {
+/** Wrap a model symbol-body SchText as a painter text item. Schematic IU is
+ *  1e4/mm (SCH_IU_PER_MM), not the PCB scale (1e6) this hardcoded — every
+ *  library-body text item (gate markings like "&"/">=1", pin-function
+ *  labels, etc.) rendered 100x too close to the symbol's own local origin.
+ *  Same bug, same fix, as SchematicSymbol/SchPin/SchText's own
+ *  getOrigin()/getFont(). */
+function bodyTextAdapter(t: SchText): PainterTextItem {
 	return {
-		value: f.getText(),
-		getOrigin: () => ({ x: f.pos.x / 1e6, y: f.pos.y / 1e6, rotation: f.text.rotation ?? 0 }),
-		getUuid: () => f.uuid.asString(),
-		getFont: () => ({ height: Math.max(f.text.size.x, f.text.size.y) / 1e6 || 1.27, thickness: 0.15, bold: f.text.isBold, italic: f.text.isItalic }),
+		value: t.getText(),
+		getOrigin: () => ({ x: iuToMM(schIuScale, t.getPos().x), y: iuToMM(schIuScale, t.getPos().y), rotation: t.text.rotation ?? 0 }),
+		getUuid: () => t.uuid.asString(),
+		getFont: () => ({ height: iuToMM(schIuScale, Math.max(t.text.size.x, t.text.size.y)) || 1.27, thickness: 0.15, bold: t.text.isBold, italic: t.text.isItalic }),
 		getAnchorPoint: () => ({ x: 0.5, y: 0.5 }),
 	};
 }

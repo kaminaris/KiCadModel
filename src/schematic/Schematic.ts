@@ -49,6 +49,18 @@ export class Schematic extends EdaItem {
 		return out;
 	}
 
+	/** Port of `SCHEMATIC::GetAllBusAliases()` — every `(bus_alias ...)`
+	 *  declared across every screen, name-keyed with later screens winning a
+	 *  same-name collision (mirrors real KiCad's own
+	 *  `m_bus_alias_cache[alias->GetName()] = alias` overwrite-on-iterate). */
+	getAllBusAliases(): import('./SchematicScreen').BusAlias[] {
+		const byName = new Map<string, import('./SchematicScreen').BusAlias>();
+		for (const screen of this.allScreens()) {
+			for (const alias of screen.busAliases) byName.set(alias.name, alias);
+		}
+		return [...byName.values()];
+	}
+
 	/** Resolve (and record) a library symbol by its LIB_ID. */
 	addLibSymbol(sym: LibSymbol): void {
 		if (sym.libId) this.symbolLibs.set(sym.libId, sym);
@@ -86,5 +98,18 @@ export class Schematic extends EdaItem {
 	/** The path segments composing the current sheet path. */
 	currentSheetPath(): SheetPathSegment[] {
 		return this.currentSheet.path;
+	}
+
+	clone(): Schematic {
+		const c = new Schematic(this.parent, this.uuid);
+		c.rootSheet = this.rootSheet.clone() as SchematicSheet;
+		c.sheets = this.sheets.map(s => s === this.rootSheet ? c.rootSheet : s.clone() as SchematicSheet);
+		c.symbolLibs = new Map(this.symbolLibs);
+		c.currentSheet = this.currentSheet;
+		c.projectName = this.projectName;
+		c.schematicFileName = this.schematicFileName;
+		c.hasHierarchy = this.hasHierarchy;
+		c.version = this.version;
+		return c;
 	}
 }

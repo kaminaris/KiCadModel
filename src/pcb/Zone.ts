@@ -11,8 +11,14 @@ import { Box2i } from '../core/Box2i';
 import { EdaItem } from '../core/EdaItem';
 import { LayerSet } from './LayerSet';
 import { ZONE_CONNECTION } from './Padstack';
-import { iuToMM, pcbIuScale } from '../core/IuScale';
-import { layerNameFromId } from './layerNames';
+import { iuToMM, mmToIU, pcbIuScale } from '../core/IuScale';
+import { layerIdFromName, layerNameFromId } from './layerNames';
+
+export type ZoneHatchStyleName = 'none' | 'edge' | 'full';
+export type ZonePadConnectionType = 'thermal' | 'full' | 'none' | 'thru_hole_only';
+export type ZoneSmoothingType = 'none' | 'chamfer' | 'fillet';
+export type ZoneIslandRemovalMode = 'always' | 'never' | 'area';
+export interface ZoneKeepoutSettings { tracks: boolean; vias: boolean; pads: boolean; zoneFills: boolean; footprints: boolean; }
 
 export const enum ZONE_FILL_MODE {
 	SOLID = 0,
@@ -48,6 +54,7 @@ export const enum ZONE_HATCH_STYLE {
 export type ZoneOutline = Vec2i[];
 
 export class Zone extends BoardConnectedItem {
+	readonly name = 'zone';
 	zoneName = '';
 	layerSetInternal: LayerSet;
 	priority = 0;
@@ -70,6 +77,13 @@ export class Zone extends BoardConnectedItem {
 	/** Checked/keepout flags (KiCad's m_isKeepout / rule handling). */
 	isKeepout = false;
 	isCopperPour = true;
+	locked = false;
+	thermalGap = mmToIU(pcbIuScale, 0.5);
+	thermalSpokeWidth = mmToIU(pcbIuScale, 0.5);
+	hatchStyleName: ZoneHatchStyleName = 'edge';
+	hatchPitch = mmToIU(pcbIuScale, 0.5);
+	keepout: ZoneKeepoutSettings = { tracks: false, vias: false, pads: false, zoneFills: false, footprints: false };
+	filled = false;
 	/** Per-layer filled polygon results (KiCad's m_FilledPolysList). */
 	filledPolygons: Map<PcbLayerId, { outline: ZoneOutline; holes: ZoneOutline[] }[]> = new Map();
 
@@ -98,8 +112,7 @@ export class Zone extends BoardConnectedItem {
 	 *  model stores hatch fields directly, so answer a small synth object. */
 	findFirstChildByName(name: string): { attributes: ({ value: string | number })[] } | undefined {
 		if (name === 'hatch') {
-			const style: string = this.hatchStyle === 1 ? 'full' : this.hatchStyle === 2 ? 'boundary' : this.hatchStyle === 3 ? 'cross' : 'edge';
-			return { attributes: [ { value: style }, { value: this.hatchGap > 0 ? iuToMM(pcbIuScale, this.hatchGap) : 0.5 } ] };
+			return { attributes: [ { value: this.hatchStyleName }, { value: iuToMM(pcbIuScale, this.hatchPitch) } ] };
 		}
 		return undefined;
 	}
@@ -115,9 +128,67 @@ export class Zone extends BoardConnectedItem {
 	setAssignedPriority(p: number): void { this.priority = p; }
 	getPadConnection(): ZONE_CONNECTION { return this.padConnection; }
 	setPadConnection(c: ZONE_CONNECTION): void { this.padConnection = c; }
-	getMinThickness(): number { return this.minThickness; }
+	getMinThickness(): number { return iuToMM(pcbIuScale, this.minThickness); }
 	getFillMode(): ZONE_FILL_MODE { return this.fillMode; }
 	setFillMode(m: ZONE_FILL_MODE): void { this.fillMode = m; }
+	isLocked(): boolean { return this.locked; }
+	setLocked(value: boolean): void { this.locked = value; }
+	isRuleArea(): boolean { return this.isKeepout; }
+	getDoNotAllowZoneFills(): boolean { return this.isKeepout && this.keepout.zoneFills; }
+	getKeepoutSettings(): ZoneKeepoutSettings { return { ...this.keepout }; }
+	setKeepoutSettings(settings: ZoneKeepoutSettings): void { this.isKeepout = true; this.isCopperPour = false; this.keepout = { ...settings }; }
+	getPriority(): number { return this.priority; }
+	getClearance(): number { return iuToMM(pcbIuScale, this.localClearance ?? 0); }
+	getHatch(): { style: ZoneHatchStyleName; pitchMm: number } { return { style: this.hatchStyleName, pitchMm: iuToMM(pcbIuScale, this.hatchPitch) }; }
+	getPadConnectionType(): ZonePadConnectionType {
+		return this.padConnection === ZONE_CONNECTION.NONE ? 'none'
+			: this.padConnection === ZONE_CONNECTION.FULL ? 'full'
+				: this.padConnection === ZONE_CONNECTION.THT_THERMAL ? 'thru_hole_only' : 'thermal';
+	}
+	getThermalRelief(): { gapMm: number; spokeWidthMm: number } {
+		return { gapMm: iuToMM(pcbIuScale, this.thermalGap), spokeWidthMm: iuToMM(pcbIuScale, this.thermalSpokeWidth) };
+	}
+	getCornerSmoothing(): { type: ZoneSmoothingType; radiusMm: number } {
+		const type: ZoneSmoothingType = this.cornerSmoothing === ZONE_CORNER_SMOOTHING_MODE.CHAMFERED ? 'chamfer'
+			: this.cornerSmoothing === ZONE_CORNER_SMOOTHING_MODE.ARC ? 'fillet' : 'none';
+		return { type, radiusMm: iuToMM(pcbIuScale, this.cornerSmoothingChamfer) };
+	}
+	getIslandRemovalMode(): { mode: ZoneIslandRemovalMode; areaMinMm: number } {
+		const mode: ZoneIslandRemovalMode = this.islandRemoval === ZONE_ISLAND_REMOVAL_MODE.NEVER ? 'never'
+			: this.islandRemoval === ZONE_ISLAND_REMOVAL_MODE.AREA ? 'area' : 'always';
+		return { mode, areaMinMm: this.minIslandArea / (pcbIuScale.iuPerMM ** 2) };
+	}
+	setPolygon(points: { x: number; y: number }[]): void { this.outline = points.map(p => new Vec2i(mmToIU(pcbIuScale, p.x), mmToIU(pcbIuScale, p.y))); }
+	setLayers(layers: string[]): void {
+		this.layerSetInternal = LayerSet.fromList(layers.map(layerIdFromName).filter(id => id !== PcbLayerId.UNDEFINED));
+	}
+	setClearance(mm: number): void { this.localClearance = mmToIU(pcbIuScale, mm); }
+	setMinThickness(mm: number): void { this.minThickness = mmToIU(pcbIuScale, mm); }
+	setPadConnectionType(type: ZonePadConnectionType): void {
+		this.padConnection = type === 'none' ? ZONE_CONNECTION.NONE : type === 'full' ? ZONE_CONNECTION.FULL
+			: type === 'thru_hole_only' ? ZONE_CONNECTION.THT_THERMAL : ZONE_CONNECTION.THERMAL;
+	}
+	setThermalRelief(gap: number, spoke: number): void { this.thermalGap = mmToIU(pcbIuScale, gap); this.thermalSpokeWidth = mmToIU(pcbIuScale, spoke); }
+	setCornerSmoothing(type: ZoneSmoothingType, radius: number): void {
+		this.cornerSmoothing = type === 'chamfer' ? ZONE_CORNER_SMOOTHING_MODE.CHAMFERED : type === 'fillet' ? ZONE_CORNER_SMOOTHING_MODE.ARC : ZONE_CORNER_SMOOTHING_MODE.NOT_SMOOTHED;
+		this.cornerSmoothingChamfer = mmToIU(pcbIuScale, radius);
+	}
+	setIslandRemovalMode(mode: ZoneIslandRemovalMode, area: number): void {
+		this.islandRemoval = mode === 'never' ? ZONE_ISLAND_REMOVAL_MODE.NEVER : mode === 'area' ? ZONE_ISLAND_REMOVAL_MODE.AREA : ZONE_ISLAND_REMOVAL_MODE.ALWAYS;
+		this.minIslandArea = Math.round(area * pcbIuScale.iuPerMM ** 2);
+	}
+	setPriority(priority: number): void { this.priority = priority; }
+	setHatch(style: ZoneHatchStyleName, pitch: number): void { this.hatchStyleName = style; this.hatchPitch = mmToIU(pcbIuScale, pitch); }
+	setFilledPolygons(polys: { layer: string; points: { x: number; y: number }[] }[]): void {
+		this.filledPolygons.clear();
+		for (const poly of polys) {
+			const layer = layerIdFromName(poly.layer); if (layer === PcbLayerId.UNDEFINED) continue;
+			const regions = this.filledPolygons.get(layer) ?? [];
+			regions.push({ outline: poly.points.map(p => new Vec2i(mmToIU(pcbIuScale, p.x), mmToIU(pcbIuScale, p.y))), holes: [] });
+			this.filledPolygons.set(layer, regions);
+		}
+	}
+	setFilled(value: boolean): void { this.filled = value; }
 
 	override getLayerSet(): LayerSet {
 		return this.layerSetInternal.clone();
@@ -168,6 +239,8 @@ export class Zone extends BoardConnectedItem {
 		z.localClearance = this.localClearance;
 		z.isKeepout = this.isKeepout;
 		z.isCopperPour = this.isCopperPour;
+		z.locked = this.locked; z.thermalGap = this.thermalGap; z.thermalSpokeWidth = this.thermalSpokeWidth;
+		z.hatchStyleName = this.hatchStyleName; z.hatchPitch = this.hatchPitch; z.keepout = { ...this.keepout }; z.filled = this.filled;
 		z.filledPolygons = new Map();
 		for (const [layer, polys] of this.filledPolygons) {
 			z.filledPolygons.set(layer, polys.map(f => ({ outline: f.outline.map(p => p.clone()), holes: f.holes.map(h => h.map(p => p.clone())) })));

@@ -85,10 +85,6 @@ export class Vec2i {
 		return this.x >= aStart.x && this.x <= aEnd.x && this.y >= aStart.y && this.y <= aEnd.y;
 	}
 
-	equals(b: Vec2i): boolean {
-		return this.x === b.x && this.y === b.y;
-	}
-
 	static fromPoint(p: { x: number; y: number }): Vec2i {
 		return new Vec2i(p.x, p.y);
 	}

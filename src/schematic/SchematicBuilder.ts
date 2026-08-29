@@ -8,22 +8,28 @@
  * GPL-2.0-or-later.
  */
 import { Schematic } from './Schematic';
-import { SchematicSheet, SchematicSheetPin } from './SchematicSheet';
+import { SchematicSheet } from './SchematicSheet';
+import { SchematicSheetPin } from './SchematicSheetPin';
 import { SchematicScreen } from './SchematicScreen';
+import { SchematicItem } from './SchematicItem';
 import { SchematicSymbol, SymbolTransform } from './SchematicSymbol';
 import { LibSymbol } from './LibSymbol';
 import { SchPin, orientationFromRotationDeg } from './SchPin';
-import { SchField, TextAttrs, SchTextBase, SchText, SchTextJustify, SchTextVJustify } from './SchText';
+import { TextAttrs, SchTextBase, SchTextJustify, SchTextVJustify } from './SchTextBase';
+import { SchText } from './SchText';
+import { SchField } from './SchField';
 import { SchTextBox, SchRgba } from './SchTextBox';
 import { SchImage } from './SchImage';
 import { SchRuleArea } from './SchRuleArea';
 import { SchGroup } from './SchGroup';
-import { SchTable, SchTableCell } from './SchTable';
+import { SchTable } from './SchTable';
+import { SchTableCell } from './SchTableCell';
 import { SchShape, SchShapeType, SchLine } from './SchShape';
-import {
-	SchWire, SchBusEntry, SchLabel, SchLabelBase, SchGlobalLabel, SchHierLabel,
-	SchJunction, SchNoConnect, SchDirectiveLabel,
-} from './ConnectionItems';
+import { SchWire } from './SchWire';
+import { SchBusEntry } from './SchBusEntry';
+import { SchLabel, SchLabelBase, SchGlobalLabel, SchHierLabel, SchDirectiveLabel } from './SchLabel';
+import { SchJunction } from './SchJunction';
+import { SchNoConnect } from './SchNoConnect';
 import { SchLayerId } from './types';
 import { Vec2i } from '../core/Vec2i';
 import { Box2i } from '../core/Box2i';
@@ -35,11 +41,12 @@ import {
 } from './types';
 import type { KicadElement } from '@kicad-io/KicadElement';
 import { KicadElementSheet } from '@kicad-io/KicadElementSheet';
+import type { KicadElementSymbol } from '@kicad-io/KicadElementSymbol';
 
 const IU = (mm: number) => mmToIU(schIuScale, mm);
 
 /** Read a numeric or string attribute. */
-function attr(el: KicadElement | undefined, i: number): number | string | undefined {
+function attr(el: KicadElement | undefined, i: number): number | string | boolean | undefined {
 	return el?.attributes?.[i]?.value;
 }
 
@@ -148,7 +155,7 @@ export class SchematicBuilder {
 		}
 	}
 
-	private buildLibSymbol(symEl: any): LibSymbol | null {
+	buildLibSymbol(symEl: any): LibSymbol | null {
 		const sym = new LibSymbol();
 		const name = symEl.symbolName ?? symEl.attributes?.[0]?.value ?? '';
 		sym.name = name;
@@ -162,9 +169,30 @@ export class SchematicBuilder {
 		sym.inBom = childValue(symEl, 'in_bom') !== 'no';
 		sym.excludeFromSim = childValue(symEl, 'exclude_from_sim') === 'yes';
 		sym.duplicatePinNumbersAreJumpers = childValue(symEl, 'duplicate_pin_numbers_are_jumpers') === 'yes';
+		sym.pinNumbersHidden = symEl.arePinNumbersHidden?.() ?? false;
+		sym.pinNamesHidden = symEl.arePinNameLabelsHidden?.() ?? false;
+		sym.pinNameOffset = symEl.getPinNameOffset?.() ?? 0;
+		sym.associatedFootprints = symEl.getFPFilters?.() ?? [];
 
-		// Pins: KiCad stores `(pin (number "1") (name "A") (type "input") (shape? ) (at x y) (length L) (unit U) (at ...))`
-		for (const pinEl of symEl.findAllChildrenByName('pin')) {
+		// Pins: KiCad stores `(pin (number "1") (name "A") (type "input") (shape? ) (at x y) (length L) ...)` —
+		// NO `(unit ...)` child on the pin element itself (confirmed against
+		// a real file); like body shapes, a pin's unit/body-style come
+		// entirely from which `(symbol "LibName_UNIT_BODYSTYLE" ...)`
+		// sub-element it's nested inside (parsePin's own `(unit ...)` read
+		// is dead code for real files — kept for any synthetic/legacy input
+		// that might still use it). Real pins are always nested this way,
+		// so the authoritative scan is inside the nested-symbol loop below
+		// (which sets pin.unit/bodyStyle from the wrapper's own name,
+		// exactly like it already does for shapes); this flat, DIRECT-child-
+		// only scan is only the legacy/synthetic fallback for a pin placed
+		// straight under the outer element, same fallback shape the shape/
+		// text loop below already has. Was `findAllChildrenByName` (a
+		// recursive scan) — that silently gave every pin unit 0 regardless
+		// of its real containing unit (whichever value the nested loop
+		// below would separately compute never got applied, since this
+		// flat scan claimed every pin first), a real bug for any multi-unit
+		// symbol, independent of body-graphics rendering.
+		for (const pinEl of symEl.findChildrenByName('pin')) {
 			const pin = new SchPin(sym);
 			this.parsePin(pinEl, pin);
 			sym.pins.push(pin);
@@ -175,15 +203,99 @@ export class SchematicBuilder {
 			this.parseProperty(propEl, sym);
 		}
 
-		// Body shapes (line/rect/circle/arc/poly on a body style)
-		for (const shapeEl of symEl.children) {
-			if (['line', 'rectangle', 'circle', 'arc', 'polyline', 'bezier'].includes(shapeEl.name)) {
-				const shape = this.parseShape(shapeEl, sym);
+		// Body shapes (line/rect/circle/arc/poly on a body style). Real KiCad
+		// ALWAYS nests these inside a `(symbol "LibName_UNIT_BODYSTYLE" ...)`
+		// sub-element (confirmed against a real file — even a trivial
+		// single-unit power symbol like power:GND wraps its one polyline in
+		// `(symbol "GND_0_1" (polyline ...))`), never as a direct child of
+		// the outer `(symbol "Library:Name" ...)` — the old direct-children-
+		// only scan here NEVER matched a real symbol's body shapes at all,
+		// silently rendering every symbol as pins with no body outline on
+		// the model path. Found via a live-browser check against a real
+		// project (a hand-picked test fixture had never exercised this).
+		// Only a handful of legacy/synthetic symbols (if any) put shapes
+		// directly under the outer element, so that flat case is still
+		// handled as a fallback.
+		for (const child of symEl.children) {
+			if (['line', 'rectangle', 'circle', 'arc', 'polyline', 'bezier'].includes(child.name)) {
+				const shape = this.parseShape(child, sym);
 				if (shape) sym.drawings.push(shape);
+			}
+			else if (child.name === 'text') {
+				const text = this.parseSymbolBodyText(child, sym, 0, 0);
+				if (text) sym.bodyText.push(text);
+			}
+			else if (child.name === 'symbol') {
+				const { unit, deMorgan } = typeof child.deconstructSymbolName === 'function'
+					? child.deconstructSymbolName() : { unit: 0, deMorgan: 0 };
+				for (const shapeEl of child.children) {
+					if (shapeEl.name === 'pin') {
+						const pin = new SchPin(sym);
+						this.parsePin(shapeEl, pin);
+						pin.unit = unit;
+						pin.bodyStyle = deMorgan;
+						sym.pins.push(pin);
+						continue;
+					}
+					if (shapeEl.name === 'text') {
+						const text = this.parseSymbolBodyText(shapeEl, sym, unit, deMorgan);
+						if (!text) continue;
+						if (deMorgan === 0) sym.bodyText.push(text);
+						else {
+							const list = sym.bodyStyleText.get(deMorgan) ?? [];
+							list.push(text);
+							sym.bodyStyleText.set(deMorgan, list);
+						}
+						continue;
+					}
+					if (!['line', 'rectangle', 'circle', 'arc', 'polyline', 'bezier'].includes(shapeEl.name)) continue;
+					const shape = this.parseShape(shapeEl, sym);
+					if (!shape) continue;
+					shape.unit = unit;
+					shape.bodyStyle = deMorgan;
+					if (deMorgan === 0) sym.drawings.push(shape);
+					else {
+						const list = sym.bodyStyleDrawings.get(deMorgan) ?? [];
+						list.push(shape);
+						sym.bodyStyleDrawings.set(deMorgan, list);
+					}
+				}
 			}
 		}
 		sym.rebuildPinIndex();
 		return sym;
+	}
+
+	/** `(text ["private"] "value" (at X Y ANGLE) (effects ...))` — a symbol
+	 *  BODY text graphic (gate markings like "&"/"≥1", pin-count labels),
+	 *  real KiCad reuses SCH_TEXT for this (no separate LIB_TEXT class) with
+	 *  `SetLayer(LAYER_DEVICE)`/`SetUnit`/`SetBodyStyle` — confirmed against
+	 *  `sch_io_kicad_sexpr_parser.cpp`'s `parseSymbolText()`. NOT a property
+	 *  field (Reference/Value/etc — those are `(property ...)`, parsed
+	 *  separately into `sym.fields`). */
+	private parseSymbolBodyText(el: any, parent: LibSymbol, unit: number, bodyStyle: number): SchText | null {
+		const value = el.value ?? el.attributes?.[0]?.value;
+		if (typeof value !== 'string') return null;
+		const text = new SchText(parent);
+		text.unit = unit;
+		text.bodyStyle = bodyStyle;
+		text.setText(value);
+		const ap = parseAt(el);
+		if (ap && ap.x !== undefined && ap.y !== undefined) {
+			text.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
+			text.text.rotation = ap.rotation ?? 0;
+		}
+		const sizeEl = el.findFirstChildByName?.('effects')?.findFirstChildByName?.('font')
+			?.findFirstChildByName?.('size') as any;
+		if (sizeEl) {
+			const sx = sizeEl.width ?? sizeEl.attributes?.[0]?.value;
+			const sy = sizeEl.height ?? sizeEl.attributes?.[1]?.value;
+			if (typeof sx === 'number' && typeof sy === 'number') text.text.size = new Vec2i(IU(sx), IU(sy));
+		}
+		const font = el.findFirstChildByName?.('effects')?.findFirstChildByName?.('font') as any;
+		if (font?.findFirstChildByName?.('bold')?.value) text.text.isBold = true;
+		if (font?.findFirstChildByName?.('italic')?.value) text.text.isItalic = true;
+		return text;
 	}
 
 	private parsePin(pinEl: any, pin: SchPin): void {
@@ -195,13 +307,20 @@ export class SchematicBuilder {
 		// pin element's own bare attributes[0]/[1], NOT `(type)`/`(shape)`
 		// children (KicadElementPin has no afterParse, so attributes survive).
 		const type = (pinEl.attributes?.[0]?.value as string | undefined) ?? 'unspecified';
-		pin.type = electricalTypeFromName(type);
+		pin.electricalType = electricalTypeFromName(type);
 		const shape = pinEl.attributes?.[1]?.value as string | undefined;
 		if (shape) pin.shape = graphicShapeFromName(shape);
 		// `(length ...)`/`(unit ...)` are KicadElementNumeric — attributes
 		// clear into `.value`, same gotcha as elsewhere in this file.
+		// Was `Math.round(len * 1e6)` — the PCB IU scale, not schematic's
+		// (1e4/mm, same as the `IU()` helper used for pin.pos two lines
+		// below). This alone stored pin.length 100x too large in IU terms;
+		// paired with SchPin.getLength()'s OWN matching `/1e6` bug (now
+		// fixed, see SchPin.ts) the two cancelled out to read back the
+		// correct mm value by coincidence — fixing only one side without
+		// the other would have made pins render 100x too LONG instead.
 		const len = (pinEl.findFirstChildByName('length') as any)?.value;
-		if (typeof len === 'number') pin.length = Math.round(len * 1e6);
+		if (typeof len === 'number') pin.length = IU(len);
 		const unit = (pinEl.findFirstChildByName('unit') as any)?.value;
 		if (typeof unit === 'number') pin.unit = unit;
 		const alt = pinEl.findFirstChildByName('alt')?.attributes?.[0]?.value;
@@ -210,7 +329,7 @@ export class SchematicBuilder {
 		// (after electricalType/shape) — pin has no `(hide ...)` child.
 		pin.hidden = pinEl.attributes?.some((a: any) => a?.value === 'hide') ?? false;
 		const ap = parseAt(pinEl);
-		if (ap && ap.x !== undefined && ap.y !== undefined) pin.pos = new Vec2i(IU(ap.x), IU(ap.y));
+		if (ap && ap.x !== undefined && ap.y !== undefined) pin.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 		if (ap && ap.rotation !== undefined) pin.orientation = orientationFromRotationDeg(ap.rotation);
 		const uid = stringValue(pinEl.findFirstChildByName('uuid'));
 		if (uid) pin.uuid = KicadUuid.fromString(uid);
@@ -224,7 +343,7 @@ export class SchematicBuilder {
 		f.setText(value);
 		const ap = parseAt(propEl);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			f.pos = new Vec2i(IU(ap.x), IU(ap.y));
+			f.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 			f.text.rotation = ap.rotation ?? 0;
 		}
 		const effects = propEl.findFirstChildByName?.('effects') as any;
@@ -233,7 +352,19 @@ export class SchematicBuilder {
 		if (sizeEl && typeof sizeEl.width === 'number' && typeof sizeEl.height === 'number') {
 			f.text.size = new Vec2i(IU(sizeEl.width), IU(sizeEl.height));
 		}
-		if (effects?.findFirstChildByName?.('hide')?.value) f.text.isVisible = false;
+		// `(hide yes)` is a direct child of `(property ...)` itself — a
+		// SIBLING of `(effects ...)`, not nested inside it (confirmed against
+		// a real file: `power:GND`'s Reference property has `(at ..)(show_name
+		// no)(do_not_autoplace no)(hide yes)(effects ...)` all as one flat
+		// list). Checking `effects?.findFirstChildByName('hide')` — one
+		// nesting level too deep — never found it, so EVERY field on EVERY
+		// symbol silently reported `isVisible: true` regardless of what the
+		// file actually said, inflating (or wrongly suppressing, for the
+		// inverse case) every visible-field text render on the model path.
+		const hideEl = propEl.findFirstChildByName?.('hide') as any;
+		if (hideEl?.value === true || hideEl?.attributes?.[0]?.value === true || hideEl?.attributes?.[0]?.value === 'yes') {
+			f.text.isVisible = false;
+		}
 		if (font?.findFirstChildByName?.('bold')?.value) f.text.isBold = true;
 		if (font?.findFirstChildByName?.('italic')?.value) f.text.isItalic = true;
 		owner.fields.push(f);
@@ -338,7 +469,7 @@ export class SchematicBuilder {
 		const instancesEl = root.findFirstChildByName('instances');
 		if (instancesEl) {
 			for (const pathEl of instancesEl.findAllChildrenByName('path')) {
-				const path = childValue(pathEl, 'path') ?? attr(pathEl, 0)?.value ?? '';
+				const path = childValue(pathEl, 'path') ?? attr(pathEl, 0) ?? '';
 				const ref = childValue(pathEl, 'reference') ?? '';
 				const unit = pathEl.findFirstChildByName('unit')?.attributes?.[0]?.value;
 				if (typeof path === 'string' && path) {
@@ -354,6 +485,9 @@ export class SchematicBuilder {
 			else if (child.name === 'sheet') {
 				this.parseSheet(child as any, sch, screen);
 			}
+			else if (child.name === 'bus_alias') {
+				this.parseBusAlias(child, screen);
+			}
 			else {
 				const item = this.parseGenericItem(child, screen);
 				if (item) screen.append(item);
@@ -363,6 +497,8 @@ export class SchematicBuilder {
 
 	private parsePlacedSymbol(symEl: KicadElementSymbol, screen: SchematicScreen, sch: Schematic): void {
 		const s = new SchematicSymbol(screen);
+		const uid = stringValue(symEl.findFirstChildByName('uuid'));
+		if (uid) s.uuid = KicadUuid.fromString(uid);
 		const libId = symEl.getLibId() ?? symEl.symbolName ?? '';
 		s.libId = libId;
 		const libSym = sch.getLibSymbol(libId);
@@ -376,7 +512,7 @@ export class SchematicBuilder {
 		// position + rotation
 		const ap = parseAt(symEl as unknown as KicadElement);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			s.pos = new Vec2i(IU(ap.x), IU(ap.y));
+			s.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 			if (ap.rotation !== undefined) {
 				const rad = (ap.rotation * Math.PI) / 180;
 				s.transform.a = Math.round(Math.cos(rad));
@@ -387,6 +523,14 @@ export class SchematicBuilder {
 		}
 		const mir = symEl.getMirror?.();
 		if (mir) s.transform.mirrorX = mir === 'x';
+		// `(convert N)`/`(body_style N)` (legacy token: convert) — which De
+		// Morgan/alternate body style this instance shows. Confirmed against
+		// `sch_io_kicad_sexpr_parser.cpp`: parsed directly on the placed
+		// symbol element, defaults to BASE=1 when absent (SchematicSymbol's
+		// own constructor default).
+		const bodyStyleEl = symEl.findFirstChildByName?.('body_style') ?? symEl.findFirstChildByName?.('convert');
+		const bodyStyleRaw = (bodyStyleEl as any)?.value ?? bodyStyleEl?.attributes?.[0]?.value;
+		if (typeof bodyStyleRaw === 'number') s.activeBodyStyle = bodyStyleRaw;
 		// fields
 		for (const propEl of symEl.findAllChildrenByName('property')) {
 			this.parseProperty(propEl, s);
@@ -417,7 +561,7 @@ export class SchematicBuilder {
 	private parseSheet(sheetEl: KicadElementSheet, sch: Schematic, parentScreen: SchematicScreen): void {
 		const sheet = new SchematicSheet(parentScreen);
 		const pos = sheetEl.getPosition?.();
-		if (pos) sheet.pos = new Vec2i(IU(pos.x), IU(pos.y));
+		if (pos) sheet.setPosition(new Vec2i(IU(pos.x), IU(pos.y)));
 		const sizeEl = sheetEl.findFirstChildByName('size') as any;
 		if (sizeEl) {
 			const x = sizeEl.width ?? sizeEl.attributes?.[0]?.value;
@@ -435,10 +579,16 @@ export class SchematicBuilder {
 		for (const pinEl of sheetEl.findAllChildrenByName('pin')) {
 			const pin = new SchematicSheetPin(sheet);
 			pin.text = (pinEl.attributes?.[0]?.value as string | undefined) ?? '';
-			pin.type = (pinEl.attributes?.[1]?.value as string | undefined) ?? '';
+			pin.shape = (pinEl.attributes?.[1]?.value as string | undefined) ?? '';
 			const pp = parseAt(pinEl as unknown as KicadElement);
-			if (pp && pp.x !== undefined && pp.y !== undefined) pin.pos = new Vec2i(IU(pp.x), IU(pp.y));
+			if (pp && pp.x !== undefined && pp.y !== undefined) pin.setPosition(new Vec2i(IU(pp.x), IU(pp.y)));
 			pin.rotationDeg = pp?.rotation ?? 0;
+			const effects = pinEl.findFirstChildByName('effects') as any;
+			const justify = effects?.findFirstChildByName('justify');
+			if (justify) {
+				pin.hJustify = justify.horizontal === 'left' ? 'left' : justify.horizontal === 'right' ? 'right' : 'middle';
+				pin.vJustify = justify.vertical === 'top' ? 'top' : justify.vertical === 'bottom' ? 'bottom' : 'middle';
+			}
 			const puid = stringValue(pinEl.findFirstChildByName('uuid')); if (puid) pin.uuid = KicadUuid.fromString(puid);
 			sheet.pins.push(pin);
 		}
@@ -467,12 +617,35 @@ export class SchematicBuilder {
 		parentScreen.append(sheet);
 	}
 
+	/** `(bus_alias "NAME" (members "A" "B" "C"))` — port of
+	 *  `SCH_IO_KICAD_SEXPR_PARSER::parseBusAlias()`. Not a drawable item
+	 *  (no graphic, no position), so attached directly to the screen
+	 *  (`SCH_SCREEN::AddBusAlias()`) rather than routed through
+	 *  `parseGenericItem()`'s `SchematicItem`-returning switch. */
+	private parseBusAlias(child: KicadElement, screen: SchematicScreen): void {
+		const name = attr(child, 0);
+		if (typeof name !== 'string' || !name.trim()) return;
+		const membersEl = child.findFirstChildByName('members');
+		const members = (membersEl?.attributes ?? [])
+			.map(a => a.value)
+			.filter((v): v is string => typeof v === 'string')
+			.map(v => v.trim())
+			.filter(v => v.length > 0);
+		screen.busAliases.push({ name: name.trim(), members });
+	}
+
 	private parseGenericItem(child: KicadElement, screen: SchematicScreen): SchematicItem | null {
 		switch (child.name) {
 			case 'wire':
 			case 'bus': {
 				const w = new SchWire(screen, undefined, child.name);
 				this.parseWirePoints(child, w);
+				const strokeEl = child.findFirstChildByName('stroke') as any;
+				const sw = strokeEl?.findFirstChildByName('width')?.value;
+				if (typeof sw === 'number') w.strokeWidth = IU(sw);
+				const st = strokeEl?.findFirstChildByName('type')?.value;
+				if (typeof st === 'string') w.strokeType = st;
+				const uid = stringValue(child.findFirstChildByName('uuid')); if (uid) w.uuid = KicadUuid.fromString(uid);
 				return w;
 			}
 			case 'bus_entry':
@@ -486,8 +659,8 @@ export class SchematicBuilder {
 				const sw = sizeEl?.width ?? sizeEl?.attributes?.[0]?.value;
 				const sh = sizeEl?.height ?? sizeEl?.attributes?.[1]?.value;
 				if (ap && ap.x !== undefined && ap.y !== undefined) {
-					be.pos = new Vec2i(IU(ap.x), IU(ap.y));
-					be.start = be.pos.clone();
+					be.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
+					be.start = be.getPos().clone();
 					be.end = typeof sw === 'number' && typeof sh === 'number'
 						? new Vec2i(IU(ap.x + sw), IU(ap.y + sh)) : be.start.clone();
 				}
@@ -500,14 +673,19 @@ export class SchematicBuilder {
 			case 'junction': {
 				const j = new SchJunction(screen);
 				const ap = parseAt(child);
-				if (ap && ap.x !== undefined && ap.y !== undefined) j.pos = new Vec2i(IU(ap.x), IU(ap.y));
+				if (ap && ap.x !== undefined && ap.y !== undefined) j.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
+				const diaEl = child.findFirstChildByName('diameter') as any;
+				const dia = diaEl?.value ?? diaEl?.attributes?.[0]?.value;
+				if (typeof dia === 'number') j.setDiameter(dia);
+				const jColor = parseColorChild(child as any);
+				if (jColor) j.setColor(jColor.r, jColor.g, jColor.b, jColor.a);
 				const uid = stringValue(child.findFirstChildByName('uuid')); if (uid) j.uuid = KicadUuid.fromString(uid);
 				return j;
 			}
 			case 'no_connect': {
 				const nc = new SchNoConnect(screen);
 				const ap = parseAt(child);
-				if (ap && ap.x !== undefined && ap.y !== undefined) nc.pos = new Vec2i(IU(ap.x), IU(ap.y));
+				if (ap && ap.x !== undefined && ap.y !== undefined) nc.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 				const uid = stringValue(child.findFirstChildByName('uuid')); if (uid) nc.uuid = KicadUuid.fromString(uid);
 				return nc;
 			}
@@ -575,7 +753,7 @@ export class SchematicBuilder {
 		}
 	}
 
-	private parseLabel(child: KicadElement, screen: SchematicScreen, label: SchTextBase): SchematicItem {
+	private parseLabel(child: KicadElement, screen: SchematicScreen, label: SchLabelBase | SchText): SchematicItem {
 		// text = the first attribute (label name) — typed label/text classes
 		// (KicadElementTextBase subclasses) move it into `.value` and clear
 		// `attributes` during afterParse(), so that must be read first.
@@ -583,8 +761,13 @@ export class SchematicBuilder {
 		if (name !== undefined) label.setText(String(name));
 		const ap = parseAt(child);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			label.pos = new Vec2i(IU(ap.x), IU(ap.y));
-			label.rotationDeg = ap.rotation ?? 0;
+			label.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
+			// Label-family items store rotation in `rotationDeg` (see
+			// SchLabelBase's own doc comment on why); a plain SchText (the
+			// 'text'/'schematic_text' case) has no such field and uses
+			// `text.rotation` instead, same as every other graphic item.
+			if (label instanceof SchLabelBase) label.rotationDeg = ap.rotation ?? 0;
+			else label.text.rotation = ap.rotation ?? 0;
 		}
 		// (KicadElementSize clears attributes into `.width`/`.height` during
 		// afterParse(), same gotcha as everywhere else in this file — the raw
@@ -616,7 +799,7 @@ export class SchematicBuilder {
 		if (name !== undefined) tb.setText(String(name));
 		const ap = parseAt(child);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			tb.pos = new Vec2i(IU(ap.x), IU(ap.y));
+			tb.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 			tb.text.rotation = ap.rotation ?? 0;
 		}
 		const sizeEl = child.findFirstChildByName('size') as any;
@@ -674,7 +857,7 @@ export class SchematicBuilder {
 	private parseImage(child: KicadElement, screen: SchematicScreen): SchImage {
 		const img = new SchImage(screen);
 		const ap = parseAt(child);
-		if (ap && ap.x !== undefined && ap.y !== undefined) img.pos = new Vec2i(IU(ap.x), IU(ap.y));
+		if (ap && ap.x !== undefined && ap.y !== undefined) img.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 		// KicadElementScale (a KicadElementOffsetLike) clears attributes into
 		// `.offset`, not `.value` — the bare-`.value` read here always missed
 		// and silently kept SchImage's default scale of 1.
@@ -698,7 +881,7 @@ export class SchematicBuilder {
 		const flag = new SchDirectiveLabel(screen);
 		const ap = parseAt(child);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			flag.pos = new Vec2i(IU(ap.x), IU(ap.y));
+			flag.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 			flag.rotationDeg = ap.rotation ?? 0;
 		}
 		const lengthEl = child.findFirstChildByName('length') as any;
@@ -805,7 +988,7 @@ export class SchematicBuilder {
 		c.setText(typeof child.value === 'string' ? child.value : String(child.attributes?.[0]?.value ?? ''));
 		const ap = parseAt(child);
 		if (ap && ap.x !== undefined && ap.y !== undefined) {
-			c.pos = new Vec2i(IU(ap.x), IU(ap.y));
+			c.setPosition(new Vec2i(IU(ap.x), IU(ap.y)));
 			c.text.rotation = ap.rotation ?? 0;
 		}
 		const sizeEl = child.findFirstChildByName('size') as any;

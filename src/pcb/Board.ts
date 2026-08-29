@@ -44,6 +44,8 @@ export class Board extends BoardItem {
 	fileName = '';
 	/** generation tag (KiCad's m_generator). */
 	generator = '';
+	/** Source S-expression version, used by version-sensitive image scaling. */
+	fileVersion = 0;
 	/** modification counter (KiCad's m_timeStamp). */
 	modCounter = 0;
 	/** true when the board has any intentionally-kept zone islands etc. */
@@ -69,6 +71,14 @@ export class Board extends BoardItem {
 		}
 		else if (editable instanceof Zone) {
 			this.zones.push(editable);
+			this.indexItem(editable);
+		}
+		else if (editable instanceof NetInfoItem) {
+			// Real KiCad: BOARD::Add(NETINFO_ITEM*) goes to m_NetInfo, not the
+			// generic drawing/item list — previously unreached (nets were only
+			// ever built by BoardBuilder calling `netInfo.appendNet()` directly,
+			// never through `Board.add()`/`BOARD_COMMIT`).
+			this.netInfo.appendNet(editable);
 			this.indexItem(editable);
 		}
 		else {
@@ -104,6 +114,13 @@ export class Board extends BoardItem {
 		if (viIdx >= 0) { this.vias.splice(viIdx, 1); this.unindexItem(item); return; }
 		const zoIdx = this.zones.indexOf(item as Zone);
 		if (zoIdx >= 0) { this.zones.splice(zoIdx, 1); this.unindexItem(item); return; }
+		if (item instanceof NetInfoItem) { this.netInfo.removeNet(item); this.unindexItem(item); return; }
+		const drawingIdx = this.drawings.indexOf(item as unknown as BoardGraphic);
+		if (drawingIdx >= 0) { this.drawings.splice(drawingIdx, 1); this.unindexItem(item); return; }
+		const groupIdx = this.groups.indexOf(item);
+		if (groupIdx >= 0) { this.groups.splice(groupIdx, 1); this.unindexItem(item); return; }
+		const markerIdx = this.markers.indexOf(item);
+		if (markerIdx >= 0) { this.markers.splice(markerIdx, 1); this.unindexItem(item); return; }
 		this.modCounter++;
 	}
 
@@ -153,7 +170,7 @@ export class Board extends BoardItem {
 	move(v: Vec2i): void {
 		for (const fp of this.footprints) fp.move(v);
 		for (const t of this.tracks) t.move(v);
-		for (const v of this.vias) v.move(v);
+		for (const via of this.vias) via.move(v);
 		for (const z of this.zones) z.move(v);
 	}
 

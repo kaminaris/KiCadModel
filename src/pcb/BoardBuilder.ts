@@ -13,8 +13,8 @@ import { Board } from './Board';
 import { Footprint, FpField } from './Footprint';
 import type { FpGraphic } from './FpGraphic';
 import { Pad } from './Pad';
-import { Padstack, PAD_SHAPE, PAD_ATTRIB, PAD_DRILL_SHAPE, ZONE_CONNECTION } from './Padstack';
-import { Track, Via } from './Track';
+import { Padstack, PadLayerInfo, PAD_SHAPE, PAD_ATTRIB, PAD_DRILL_SHAPE, ZONE_CONNECTION, CUSTOM_SHAPE_ZONE_MODE } from './Padstack';
+import { Track, TrackArc, Via } from './Track';
 import { Zone, ZONE_FILL_MODE, ZONE_ISLAND_REMOVAL_MODE } from './Zone';
 import { LayerSet } from './LayerSet';
 import { NetInfoItem } from './NetInfo';
@@ -22,13 +22,19 @@ import { BoardDesignSettings, LAYER_T } from './BoardDesignSettings';
 import { BoardShape, BoardShapeType, BoardFillMode } from './BoardShape';
 import { BoardText } from './BoardText';
 import { BoardTextBox } from './BoardTextBox';
+import { BoardTable } from './BoardTable';
+import { BoardTableCell } from './BoardTableCell';
 import { BoardDimension, BoardDimensionType, BoardDimensionFormat } from './BoardDimension';
+import { BoardGroup } from './BoardGroup';
+import { BoardReferenceImage } from './BoardReferenceImage';
+import { BoardBarcode, BoardBarcodeType, BoardBarcodeEcc } from './BoardBarcode';
 import { Vec2i } from '../core/Vec2i';
 import { KicadUuid } from '../core/KicadUuid';
 import { PcbLayerId } from '../core/types';
 import { pcbIuScale, mmToIU } from '../core/IuScale';
 import { EdaItem } from '../core/EdaItem';
 import type { KicadElement } from '@kicad-io/KicadElement';
+import { KicadElementFootprint } from '@kicad-io/KicadElementFootprint';
 
 /** Layer-name → layer-id map (KiCad's layer name tokens). */
 const LAYER_NAME_TO_ID: Record<string, PcbLayerId> = {
@@ -44,8 +50,10 @@ const LAYER_NAME_TO_ID: Record<string, PcbLayerId> = {
 	'Eco1.User': PcbLayerId.Eco1_User, 'Eco2.User': PcbLayerId.Eco2_User,
 	'Edge.Cuts': PcbLayerId.Edge_Cuts, 'Margin': PcbLayerId.Margin,
 	'F.CrtYd': PcbLayerId.F_CrtYd, 'B.CrtYd': PcbLayerId.B_CrtYd,
-	'F.Fab': PcbLayerId.F_Fab, 'B.Fab': PcbLayerId.B_Fab,
+	'F.Fab': PcbLayerId.F_Fab, 'B.Fab': PcbLayerId.B_Fab, 'Rescue': PcbLayerId.Rescue,
 	'User.1': PcbLayerId.User_1, 'User.2': PcbLayerId.User_2, 'User.3': PcbLayerId.User_3, 'User.4': PcbLayerId.User_4,
+	'User.5': PcbLayerId.User_5, 'User.6': PcbLayerId.User_6, 'User.7': PcbLayerId.User_7, 'User.8': PcbLayerId.User_8,
+	'User.9': PcbLayerId.User_9, 'User.10': PcbLayerId.User_10,
 };
 
 function layerIdFromName(name: string): PcbLayerId {
@@ -97,16 +105,19 @@ export class BoardBuilder {
 	build(root: KicadElement): Board {
 		const board = new Board();
 		board.generator = String(root.findFirstChildByName?.('generator')?.attributes?.[0]?.value ?? '');
+		board.fileVersion = Number(root.findFirstChildByName?.('version')?.attributes?.[0]?.value ?? 0);
 
 		// layers (top-level `(layers ...)` node) -> design settings
 		this.buildLayers(board, root);
 		this.buildGeneral(board, root);
+		this.buildSetup(board, root);
 		this.buildNetsFromRoot(board, root);
 
 		for (const child of root.children ?? []) {
 			switch (child.name) {
 				case 'footprint': this.buildFootprint(board, child); break;
 				case 'segment': this.buildSegment(board, child); break;
+				case 'arc': this.buildTrackArc(board, child); break;
 				case 'via': this.buildVia(board, child); break;
 				case 'zone': this.buildZone(board, child); break;
 				case 'gr_line':
@@ -115,6 +126,8 @@ export class BoardBuilder {
 				case 'gr_arc':
 				case 'gr_poly':
 				case 'gr_curve':
+				case 'gr_ellipse':
+				case 'gr_ellipse_arc':
 					this.buildGraphicShape(board, child);
 					break;
 				case 'gr_text':
@@ -126,6 +139,18 @@ export class BoardBuilder {
 				case 'dimension':
 					this.buildDimension(board, child);
 					break;
+				case 'image':
+					this.buildReferenceImage(board, child);
+					break;
+				case 'barcode':
+					this.buildBarcode(board, child);
+					break;
+				case 'group':
+					board.add(this.buildGroup(board, child));
+					break;
+				case 'table':
+					board.add(this.buildTable(board, child));
+					break;
 			}
 		}
 
@@ -133,11 +158,92 @@ export class BoardBuilder {
 		return board;
 	}
 
+	/**
+	 * Port of `PCB_IO_KICAD_SEXPR::FootprintLoad()` (pcbnew/plugins/kicad/
+	 * pcb_plugin.cpp) — loads one `.kicad_mod` library footprint file
+	 * standalone, outside any board. Real KiCad parses it with the exact
+	 * same S-expr grammar/constructors `build()` uses for a footprint
+	 * embedded in a board file; there is no separate "library footprint"
+	 * parser to port. The only board-shaped state `buildFootprint()`/
+	 * `buildPad()` actually consult is the design-settings layer table (for
+	 * `*.Cu`/`*.Mask` wildcard expansion on each pad's `(layers ...)`) — real
+	 * KiCad's footprint editor/library browser run against a default 2-layer
+	 * board for the exact same reason when no project is loaded, so that's
+	 * what this passes a throwaway `Board` for; the scratch board itself is
+	 * discarded, only the parsed `Footprint` is returned.
+	 */
+	buildStandaloneFootprint(root: KicadElement): Footprint {
+		const footprintEl = root.name === 'footprint' ? root : root.findFirstChildByClass(KicadElementFootprint);
+		if (!footprintEl) {
+			throw new Error('No (footprint ...) node found');
+		}
+		const scratch = new Board();
+		for (const d of BoardDesignSettings.defaultLayers(2).values()) scratch.designSettings.addLayer(d);
+		this.buildFootprint(scratch, footprintEl);
+		const fp = scratch.footprints[scratch.footprints.length - 1];
+		if (!fp) {
+			throw new Error('Footprint failed to build');
+		}
+		fp.parent = null;
+		return fp;
+	}
+
 	private buildGeneral(board: Board, root: KicadElement): void {
 		const general = root.findFirstChildByName?.('general');
 		if (general) {
 			board.designSettings.boardThickness = mmToIU(pcbIuScale, attrNum(general, 'thickness', 0));
 		}
+	}
+
+	private buildSetup(board: Board, root: KicadElement): void {
+		const setup = root.findFirstChildByName?.('setup');
+		const grid = xyOf(setup?.findFirstChildByName?.('grid_origin'));
+		const aux = xyOf(setup?.findFirstChildByName?.('aux_axis_origin'));
+		if (grid) board.designSettings.gridOrigin = mmToIUVec(grid);
+		if (aux) board.designSettings.auxOrigin = mmToIUVec(aux);
+	}
+
+	private buildReferenceImage(board: Board, el: KicadElement): void {
+		const image = new BoardReferenceImage(board);
+		const origin = (el as any).getOrigin?.();
+		if (origin) image.pos = new Vec2i(mmToIU(pcbIuScale, origin.x), mmToIU(pcbIuScale, origin.y));
+		const layer = (el as any).getLayer?.();
+		if (layer) image.setLayer(layerIdFromName(layer) as PcbLayerId);
+		image.setScale(Number((el as any).getScale?.() ?? 1));
+		image.data = String((el as any).getData?.() ?? '');
+		const locked = el.findFirstChildByName?.('locked') as any;
+		image.locked = locked?.value === true || locked?.attributes?.[0]?.value === true || locked?.attributes?.[0]?.value === 'yes';
+		const uuid = this.uuidOf(el);
+		if (uuid) image.uuid = uuid;
+		board.add(image);
+	}
+
+	private buildBarcode(board: Board, el: KicadElement): void {
+		const barcode = new BoardBarcode(board);
+		const origin = (el as any).getOrigin?.();
+		if (origin) {
+			barcode.pos = new Vec2i(mmToIU(pcbIuScale, origin.x), mmToIU(pcbIuScale, origin.y));
+			barcode.orientationDeg = Number(origin.rotation ?? 0);
+		}
+		const layer = (el as any).getLayer?.();
+		if (layer) barcode.setLayer(layerIdFromName(layer));
+		const size = (el as any).getSize?.();
+		if (size) barcode.size = new Vec2i(mmToIU(pcbIuScale, size.width), mmToIU(pcbIuScale, size.height));
+		barcode.text = String((el as any).getBarcodeText?.() ?? '');
+		const rawType = String((el as any).getBarcodeType?.() ?? 'qr').toLowerCase();
+		barcode.barcodeType = (rawType === 'data_matrix' ? 'datamatrix'
+			: rawType === 'qrcode' ? 'qr' : rawType === 'micro_qr' ? 'microqr' : rawType) as BoardBarcodeType;
+		barcode.setErrorCorrection(String((el as any).getErrorCorrection?.() ?? 'L').toUpperCase() as BoardBarcodeEcc);
+		barcode.showText = !(el as any).isTextHidden?.();
+		barcode.textHeight = mmToIU(pcbIuScale, Number((el as any).getTextHeight?.() ?? 1));
+		barcode.knockout = !!(el as any).isKnockout?.();
+		const margins = (el as any).getMargins?.();
+		if (margins) barcode.margin = new Vec2i(mmToIU(pcbIuScale, margins.x), mmToIU(pcbIuScale, margins.y));
+		const locked = el.findFirstChildByName?.('locked') as any;
+		barcode.locked = locked?.value === true || locked?.attributes?.[0]?.value === true || locked?.attributes?.[0]?.value === 'yes';
+		const uuid = this.uuidOf(el);
+		if (uuid) barcode.uuid = uuid;
+		board.add(barcode);
 	}
 
 	private buildLayers(board: Board, root: KicadElement): void {
@@ -161,7 +267,7 @@ export class BoardBuilder {
 			if (d.name.endsWith('.Cu')) copperCount++;
 		}
 		if (board.designSettings.layers.size === 0) {
-			for (const d of BoardDesignSettings.defaultLayers(2)) board.designSettings.addLayer(d);
+			for (const d of BoardDesignSettings.defaultLayers(2).values()) board.designSettings.addLayer(d);
 		}
 		board.designSettings.copperLayerCount = copperCount || 2;
 	}
@@ -193,6 +299,10 @@ export class BoardBuilder {
 			: 'F.Cu';
 		fp.setLayer(layerIdFromName(layerName) === PcbLayerId.UNDEFINED ? PcbLayerId.F_Cu : layerIdFromName(layerName));
 
+		const lockedEl = el.findFirstChildByName?.('locked') as any;
+		fp.locked = lockedEl?.value === true || lockedEl?.attributes?.[0]?.value === 'yes'
+			|| lockedEl?.attributes?.[0]?.value === true;
+
 		// at
 		this.applyAtToTransform(el, fp);
 
@@ -200,8 +310,18 @@ export class BoardBuilder {
 			if (child.name === 'property') this.buildField(fp, child);
 			else if (child.name === 'pad') this.buildPad(fp, child, board);
 			else if (child.name === 'fp_line' || child.name === 'fp_rect' || child.name === 'fp_circle'
-				|| child.name === 'fp_arc' || child.name === 'fp_poly' || child.name === 'fp_text') {
+				|| child.name === 'fp_arc' || child.name === 'fp_poly' || child.name === 'fp_curve' || child.name === 'fp_text'
+				|| child.name === 'fp_text_box') {
 				this.buildFootprintGraphic(fp, child);
+			}
+			else if (child.name === 'group') {
+				fp.groups.push(this.buildGroup(fp, child));
+			}
+			else if (child.name === 'dimension') {
+				fp.dimensions.push(this.buildDimensionItem(fp, child));
+			}
+			else if (child.name === 'table') {
+				fp.tables.push(this.buildTable(fp, child));
 			}
 		}
 
@@ -210,7 +330,7 @@ export class BoardBuilder {
 		board.add(fp);
 	}
 
-	/** `fp_line`/`fp_rect`/`fp_circle`/`fp_arc`/`fp_poly`/`fp_text` — footprint-
+	/** `fp_line`/`fp_rect`/`fp_circle`/`fp_arc`/`fp_poly`/`fp_curve`/`fp_text`/`fp_text_box` — footprint-
 	 *  body graphics, in the footprint's own local (unrotated, untranslated)
 	 *  coordinate frame — geometry conventions confirmed identical to their
 	 *  `gr_*` board-level counterparts (see buildGraphicShape's doc comment),
@@ -268,6 +388,18 @@ export class BoardBuilder {
 				g = { kind: 'poly', layer, width, filled, points };
 			}
 		}
+		else if (el.name === 'fp_curve') {
+			const ptsEl = el.findFirstChildByName?.('pts');
+			const points: Vec2i[] = [];
+			for (const xy of ptsEl?.children ?? []) {
+				if (xy.name !== 'xy') continue;
+				const p = xyOf(xy);
+				if (p) points.push(mmToIUVec(p));
+			}
+			if (points.length >= 2) {
+				g = { kind: 'bezier', layer, width, points };
+			}
+		}
 		else if (el.name === 'fp_text') {
 			const anyEl = el as any;
 			const text = typeof anyEl.value === 'string' ? anyEl.value
@@ -299,6 +431,47 @@ export class BoardBuilder {
 				justifyY: justifyVals.includes('top') ? 'top' : justifyVals.includes('bottom') ? 'bottom' : 'center',
 				hide: !!el.findFirstChildByName?.('hide'),
 			} as FpGraphic;
+		}
+		else if (el.name === 'fp_text_box') {
+			const anyEl = el as any;
+			const value = typeof anyEl.value === 'string' ? anyEl.value
+				: (typeof el.attributes?.[0]?.value === 'string' ? el.attributes[0]!.value as string : '');
+			const start = xyOf(el.findFirstChildByName?.('start'));
+			const end = xyOf(el.findFirstChildByName?.('end'));
+			const angleEl = el.findFirstChildByName?.('angle') as any;
+			const angleDeg = angleEl ? Number(angleEl.value ?? angleEl.attributes?.[0]?.value ?? 0) : 0;
+			const marginsEl = el.findFirstChildByName?.('margins') as any;
+			const margins: [number, number, number, number] = marginsEl
+				? [0, 1, 2, 3].map(i => typeof marginsEl.attributes?.[i]?.value === 'number' ? mmToIU(pcbIuScale, marginsEl.attributes[i].value as number) : 0) as [number, number, number, number]
+				: [0, 0, 0, 0];
+			const effects = el.findFirstChildByName?.('effects');
+			const font = effects?.findFirstChildByName?.('font');
+			const sizeEl = font?.findFirstChildByName?.('size') as any;
+			const fontSize = sizeEl
+				? new Vec2i(mmToIU(pcbIuScale, sizeEl.width ?? sizeEl.attributes?.[0]?.value ?? 1), mmToIU(pcbIuScale, sizeEl.height ?? sizeEl.attributes?.[1]?.value ?? 1))
+				: new Vec2i(mmToIU(pcbIuScale, 1), mmToIU(pcbIuScale, 1));
+			const thick = font?.findFirstChildByName?.('thickness') as any;
+			const fontThickness = thick ? mmToIU(pcbIuScale, thick.value ?? thick.attributes?.[0]?.value ?? 0) : 0;
+			const isBold = !!font?.findFirstChildByName?.('bold');
+			const isItalic = !!font?.findFirstChildByName?.('italic');
+			const justify: { hJustify: -1 | 0 | 1; vJustify: -1 | 0 | 1 } = { hJustify: 0, vJustify: 0 };
+			this.applyJustify(effects, justify);
+			const strokeEl = el.findFirstChildByName?.('stroke');
+			const strokeWidth = mmToIU(pcbIuScale, childRaw(strokeEl, 'width') as number ?? 0);
+			const strokeType = String(strokeEl?.findFirstChildByName?.('type')?.attributes?.[0]?.value ?? 'default');
+			const borderEl = el.findFirstChildByName?.('border') as any;
+			const border = borderEl ? (borderEl.value === true || borderEl.attributes?.[0]?.value === true || borderEl.attributes?.[0]?.value === 'yes') : true;
+			const knockoutEl = el.findFirstChildByName?.('knockout') as any;
+			const knockout = !!knockoutEl && (knockoutEl.value === true || knockoutEl.attributes?.[0]?.value === true || knockoutEl.attributes?.[0]?.value === 'yes');
+			if (start && end) {
+				g = {
+					kind: 'textbox', layer, value, angleDeg, margins,
+					fontSize, fontThickness, isBold, isItalic,
+					hJustify: justify.hJustify, vJustify: justify.vJustify,
+					strokeWidth, strokeType, border, knockout,
+					start: mmToIUVec(start), end: mmToIUVec(end),
+				};
+			}
 		}
 		if (g) fp.drawings.push(g);
 	}
@@ -332,7 +505,7 @@ export class BoardBuilder {
 		const font = el.findFirstChildByName?.('effects')?.findFirstChildByName?.('font');
 		const sizeEl = font?.findFirstChildByName?.('size');
 		if (sizeEl) {
-			field.fontSize = new Vec2i(mmToIU(pcbIuScale, sizeEl.attributes?.[0]?.value ?? 0), mmToIU(pcbIuScale, sizeEl.attributes?.[1]?.value ?? 0));
+			field.fontSize = new Vec2i(mmToIU(pcbIuScale, Number(sizeEl.attributes?.[0]?.value ?? 0)), mmToIU(pcbIuScale, Number(sizeEl.attributes?.[1]?.value ?? 0)));
 			const thick = font?.findFirstChildByName?.('thickness') as any;
 			// KicadElementThickness (a KicadElementNumeric) clears attributes
 			// into `.value` during afterParse() — same gotcha found/fixed on
@@ -392,9 +565,77 @@ export class BoardBuilder {
 		// size fallback if getSize missing
 		if (pad.padstack.anchorSize.x === 0 && pad.padstack.anchorSize.y === 0) {
 			const sizeEl = el.findFirstChildByName?.('size');
-			if (sizeEl) pad.padstack.anchorSize = new Vec2i(mmToIU(pcbIuScale, sizeEl.attributes?.[0]?.value ?? 0), mmToIU(pcbIuScale, sizeEl.attributes?.[1]?.value ?? sizeEl.attributes?.[0]?.value ?? 0));
+			if (sizeEl) pad.padstack.anchorSize = new Vec2i(mmToIU(pcbIuScale, Number(sizeEl.attributes?.[0]?.value ?? 0)), mmToIU(pcbIuScale, Number(sizeEl.attributes?.[1]?.value ?? sizeEl.attributes?.[0]?.value ?? 0)));
+		}
+		this.applyPadLayers(pad, el, board);
+		// options + primitives — CUSTOM shape only (real KiCad's `(options
+		// (clearance outline|convexhull)(anchor circle|rect))` + `(primitives
+		// gr_line/gr_arc/gr_circle/gr_rect/gr_poly/gr_curve/gr_bbox/gr_vector ...)`).
+		const optionsEl = el.findFirstChildByName?.('options');
+		if (optionsEl) {
+			const clearanceEl = optionsEl.findFirstChildByName?.('clearance');
+			if (String(clearanceEl?.attributes?.[0]?.value ?? '') === 'convexhull') {
+				pad.padstack.customShapeInZoneOpt = CUSTOM_SHAPE_ZONE_MODE.CONVEXHULL;
+			}
+			const anchorEl = optionsEl.findFirstChildByName?.('anchor');
+			if (String(anchorEl?.attributes?.[0]?.value ?? '') === 'rect') {
+				pad.padstack.customAnchorShape = PAD_SHAPE.RECTANGLE;
+			}
+		}
+		const primitivesEl = el.findFirstChildByName?.('primitives');
+		if (primitivesEl) {
+			for (const child of primitivesEl.children ?? []) {
+				const prim = this.buildGraphicShapeItem(pad, child);
+				if (prim) pad.padstack.primitives.push(prim);
+			}
 		}
 		fp.addPad(pad);
+	}
+
+	/** `(layers "F.Cu" "F.Mask" ...)` — previously entirely unparsed:
+	 *  `Padstack.layerSet()` defaults to `[F.Cu, B.Cu]` whenever no layer has
+	 *  explicit info (see its own doc comment), so EVERY pad's technical-
+	 *  layer flashing (solder mask/paste aperture rendering — see
+	 *  BoardPainter.buildPadTechnicalItems) and `(layers ...)` round-trip
+	 *  (BoardSerializer.writePad reads `padstack.layerSet()` too) silently
+	 *  used the wrong layer set for every pad in every real file. Mirrors
+	 *  kicad-io's own `KicadElementPad.getLayers()`: an absent `(layers ...)`
+	 *  child falls back to a default by pad type (SMD: `F.Cu F.Paste F.Mask`;
+	 *  else `*.Cu *.Mask`), then any `*`-wildcard token expands via the same
+	 *  regex-substitution approach against the board's OWN declared layer
+	 *  names (parsed earlier in build(), before any footprint) — not
+	 *  BoardPainter's `getGlobalLayerNames()`, which reads
+	 *  `board.rootElement` and is always empty for a model board (`buildFromModel`
+	 *  passes a `{ rootElement: {} }` stand-in), so wildcard expansion must
+	 *  happen here at parse time instead of at render time. */
+	private applyPadLayers(pad: Pad, el: KicadElement, board: Board): void {
+		const layersEl = el.findFirstChildByName?.('layers');
+		const raw: string[] = layersEl?.attributes?.map(a => String(a.value)) ?? [];
+		const isSmd = pad.attribute === PAD_ATTRIB.SMD;
+		const names = raw.length > 0 ? raw : (isSmd ? ['F.Cu', 'F.Paste', 'F.Mask'] : ['*.Cu', '*.Mask']);
+		const allLayerNames = [...board.designSettings.layers.values()].map(d => d.name);
+
+		const expanded: string[] = [];
+		for (const name of names) {
+			if (name.includes('*')) {
+				const regex = new RegExp('^' + name.replace(/\*/g, '.*') + '$');
+				expanded.push(...allLayerNames.filter(n => regex.test(n)));
+			}
+			else {
+				expanded.push(name);
+			}
+		}
+
+		for (const name of expanded) {
+			const id = layerIdFromName(name);
+			if (id === PcbLayerId.UNDEFINED) continue;
+			const info = new PadLayerInfo();
+			info.shape = pad.padstack.anchorShape;
+			info.size = pad.padstack.anchorSize.clone();
+			info.offset = pad.padstack.anchorOffset.clone();
+			info.radiusRatio = pad.padstack.anchorRoundRectRadiusRatio;
+			pad.padstack.setLayerInfo(id, info);
+		}
 	}
 
 	// --- tracks / vias ---------------------------------------------------------
@@ -415,15 +656,32 @@ export class BoardBuilder {
 		board.add(track);
 	}
 
+	private buildTrackArc(board: Board, el: KicadElement): void {
+		const arc = new TrackArc(board);
+		this.applyNetCode(el, arc);
+		const start = xyOf(el.findFirstChildByName?.('start'));
+		const mid = xyOf(el.findFirstChildByName?.('mid'));
+		const end = xyOf(el.findFirstChildByName?.('end'));
+		if (start && mid && end) arc.setStartMidEnd(start.x, start.y, mid.x, mid.y, end.x, end.y);
+		const w = el.findFirstChildByName?.('width') as any;
+		if (w) arc.width = mmToIU(pcbIuScale, w.value ?? w.attributes?.[0]?.value ?? 0);
+		this.applyLayer(el, arc);
+		const u = this.uuidOf(el); if (u) arc.uuid = u;
+		board.add(arc);
+	}
+
 	private buildVia(board: Board, el: KicadElement): void {
 		const via = new Via(board);
 		this.applyNetCode(el, via);
-		this.applyAtToTarget(el, via);
-		via.start = via.end = via.getPosition();
+		// Via has no `pos0` (unlike Pad) — applyAtToTarget only sets that
+		// field, so `(at x y)` is applied directly via setPosition() instead
+		// (Track/Via's own start==end position accessor).
+		const at = xyOf(el.findFirstChildByName?.('at'));
+		if (at) via.setPosition(new Vec2i(mmToIU(pcbIuScale, at.x), mmToIU(pcbIuScale, at.y)));
 		const size = el.findFirstChildByName?.('size');
-		if (size) via.width = mmToIU(pcbIuScale, size.attributes?.[0]?.value ?? 0);
+		if (size) via.width = mmToIU(pcbIuScale, Number(size.attributes?.[0]?.value ?? 0));
 		const drill = el.findFirstChildByName?.('drill');
-		if (drill) via.drill = mmToIU(pcbIuScale, drill.attributes?.[0]?.value ?? 0);
+		if (drill) via.drill = mmToIU(pcbIuScale, Number(drill.attributes?.[0]?.value ?? 0));
 		const layersEl = el.findFirstChildByName?.('layers');
 		if (layersEl) {
 			const names = (layersEl.attributes ?? []).map(a => a.value).filter((v): v is string => typeof v === 'string');
@@ -482,11 +740,16 @@ export class BoardBuilder {
 				if (xy.name !== 'xy') continue;
 				const x = xy.attributes?.[0]?.value;
 				const y = xy.attributes?.[1]?.value;
-				if (x !== undefined && y !== undefined) zone.outline.push(new Vec2i(mmToIU(pcbIuScale, x), mmToIU(pcbIuScale, y)));
+				if (x !== undefined && y !== undefined) zone.outline.push(new Vec2i(mmToIU(pcbIuScale, Number(x)), mmToIU(pcbIuScale, Number(y))));
 			}
 		}
 		const prio = typeof zoneEl.getPriority === 'function' ? zoneEl.getPriority() : Number(el.findFirstChildByName?.('priority')?.attributes?.[0]?.value ?? 0);
 		if (prio) zone.priority = prio;
+		zone.locked = typeof zoneEl.isLocked === 'function' ? !!zoneEl.isLocked() : !!el.findFirstChildByName?.('locked');
+		if (typeof zoneEl.getHatch === 'function') {
+			const hatch = zoneEl.getHatch(); zone.hatchStyleName = hatch.style; zone.hatchPitch = mmToIU(pcbIuScale, hatch.pitchMm);
+		}
+		if (typeof zoneEl.getClearance === 'function') zone.localClearance = mmToIU(pcbIuScale, zoneEl.getClearance());
 		const minThick = typeof zoneEl.getMinThickness === 'function' ? zoneEl.getMinThickness() : undefined;
 		if (typeof minThick === 'number') zone.minThickness = mmToIU(pcbIuScale, minThick);
 		const conn = el.findFirstChildByName?.('connect_pads');
@@ -496,10 +759,24 @@ export class BoardBuilder {
 			else if (mode === 'thermal') zone.padConnection = ZONE_CONNECTION.THERMAL;
 			else if (mode === 'thru_hole_only') zone.padConnection = ZONE_CONNECTION.THT_THERMAL;
 		}
+		if (typeof zoneEl.getPadConnectionType === 'function') zone.setPadConnectionType(zoneEl.getPadConnectionType());
 		const fill = el.findFirstChildByName?.('fill');
 		if (fill) {
 			if (fill.attributes?.[0]?.value === 'hatch') zone.fillMode = ZONE_FILL_MODE.HATCH_PATTERN;
 		}
+		if (typeof zoneEl.getThermalRelief === 'function') {
+			const thermal = zoneEl.getThermalRelief(); zone.thermalGap = mmToIU(pcbIuScale, thermal.gapMm); zone.thermalSpokeWidth = mmToIU(pcbIuScale, thermal.spokeWidthMm);
+		}
+		if (typeof zoneEl.getCornerSmoothing === 'function') {
+			const smoothing = zoneEl.getCornerSmoothing(); zone.setCornerSmoothing(smoothing.type, smoothing.radiusMm);
+		}
+		if (typeof zoneEl.getIslandRemovalMode === 'function') {
+			const island = zoneEl.getIslandRemovalMode(); zone.setIslandRemovalMode(island.mode, island.areaMinMm);
+		}
+		if (typeof zoneEl.isRuleArea === 'function' && zoneEl.isRuleArea()) {
+			zone.setKeepoutSettings(zoneEl.getKeepoutSettings());
+		}
+		zone.filled = typeof zoneEl.isFilled === 'function' ? !!zoneEl.isFilled() : false;
 		// Per-layer filled polygons (for the connectivity/zone-fill inputs).
 		if (typeof zoneEl.getFilledPolygons === 'function') {
 			const filled = zoneEl.getFilledPolygons() as { layer: string; points: { x: number; y: number }[] }[];
@@ -517,6 +794,28 @@ export class BoardBuilder {
 		board.add(zone);
 	}
 
+	/** `(group "name" (uuid ...) (members "uuid1" "uuid2" ...))` — same
+	 *  grammar as the schematic side's SCH_GROUP (shared kicad-io
+	 *  KicadElementGroup class). Two real call sites: a board-root group
+	 *  (added to `board.drawings` — Board has no dedicated `groups` field
+	 *  wired up yet, see BoardGroup.ts's own doc comment) and a group nested
+	 *  INSIDE a `(footprint ...)` block, grouping the footprint's own
+	 *  sub-items (confirmed in `jetson-agx-thor-baseboard.kicad_pcb`, 3
+	 *  instances) — same grammar, different parent, so this just builds and
+	 *  returns the item; each caller attaches it appropriately. Both were
+	 *  previously entirely unparsed, silently dropping every group on save. */
+	private buildGroup(parent: EdaItem, el: KicadElement): BoardGroup {
+		const g = new BoardGroup(parent);
+		g.groupName = (el as any).groupName ?? (el.attributes?.[0]?.value as string | undefined) ?? '';
+		const lockedEl = el.findFirstChildByName?.('locked') as any;
+		g.locked = lockedEl?.value === true || lockedEl?.attributes?.[0]?.value === 'yes' || lockedEl?.attributes?.[0]?.value === true;
+		const membersEl = el.findFirstChildByName?.('members') as any;
+		g.memberUuids = (membersEl?.attributes ?? []).map((a: any) => String(a.value));
+		const u = this.uuidOf(el);
+		if (u) g.uuid = u;
+		return g;
+	}
+
 	/** `gr_line`/`gr_rect`/`gr_circle`/`gr_arc`/`gr_poly`/`gr_curve` — a
 	 *  standalone board-level graphic. Geometry conventions per shape kind
 	 *  are confirmed against kicad-io's own element classes (NOT assumed
@@ -525,7 +824,15 @@ export class BoardBuilder {
 	 *  (end)`; RECTANGLE/SEGMENT are `(start)/(end)`; POLY/BEZIER are
 	 *  `(pts (xy ..)...)`. */
 	private buildGraphicShape(board: Board, el: KicadElement): void {
-		const s = new BoardShape(board);
+		const s = this.buildGraphicShapeItem(board, el);
+		if (s) board.add(s);
+	}
+
+	/** Shared shape-building core for board-root `gr_*` graphics AND pad
+	 *  `(primitives ...)` sub-shapes (`gr_vector`/`gr_bbox` proxy tags only
+	 *  appear inside the latter). Returns without adding to any parent. */
+	private buildGraphicShapeItem(parent: EdaItem, el: KicadElement): BoardShape | null {
+		const s = new BoardShape(parent);
 		switch (el.name) {
 			case 'gr_line': s.shapeKind = BoardShapeType.SEGMENT; break;
 			case 'gr_rect': s.shapeKind = BoardShapeType.RECTANGLE; break;
@@ -533,7 +840,11 @@ export class BoardBuilder {
 			case 'gr_arc': s.shapeKind = BoardShapeType.ARC; break;
 			case 'gr_poly': s.shapeKind = BoardShapeType.POLY; break;
 			case 'gr_curve': s.shapeKind = BoardShapeType.BEZIER; break;
-			default: return;
+			case 'gr_ellipse': s.shapeKind = BoardShapeType.ELLIPSE; break;
+			case 'gr_ellipse_arc': s.shapeKind = BoardShapeType.ELLIPSE_ARC; break;
+			case 'gr_vector': s.shapeKind = BoardShapeType.SEGMENT; s.isProxyItem = true; break;
+			case 'gr_bbox': s.shapeKind = BoardShapeType.RECTANGLE; s.isProxyItem = true; break;
+			default: return null;
 		}
 		if (s.shapeKind === BoardShapeType.CIRCLE) {
 			const center = xyOf(el.findFirstChildByName?.('center'));
@@ -557,16 +868,35 @@ export class BoardBuilder {
 				if (p) s.points.push(new Vec2i(mmToIU(pcbIuScale, p.x), mmToIU(pcbIuScale, p.y)));
 			}
 		}
+		else if (s.shapeKind === BoardShapeType.ELLIPSE || s.shapeKind === BoardShapeType.ELLIPSE_ARC) {
+			const center = xyOf(el.findFirstChildByName?.('center'));
+			if (center) s.ellipseCenter = new Vec2i(mmToIU(pcbIuScale, center.x), mmToIU(pcbIuScale, center.y));
+			const majorEl = el.findFirstChildByName?.('major_radius') as any;
+			s.ellipseMajorRadius = mmToIU(pcbIuScale, Number(majorEl?.value ?? majorEl?.attributes?.[0]?.value ?? 0));
+			const minorEl = el.findFirstChildByName?.('minor_radius') as any;
+			s.ellipseMinorRadius = mmToIU(pcbIuScale, Number(minorEl?.value ?? minorEl?.attributes?.[0]?.value ?? 0));
+			const rotEl = el.findFirstChildByName?.('rotation_angle') as any;
+			s.ellipseRotationDeg = Number(rotEl?.value ?? rotEl?.attributes?.[0]?.value ?? 0);
+			if (s.shapeKind === BoardShapeType.ELLIPSE_ARC) {
+				const startEl = el.findFirstChildByName?.('start_angle') as any;
+				s.ellipseStartAngleDeg = Number(startEl?.value ?? startEl?.attributes?.[0]?.value ?? 0);
+				const endEl = el.findFirstChildByName?.('end_angle') as any;
+				s.ellipseEndAngleDeg = Number(endEl?.value ?? endEl?.attributes?.[0]?.value ?? 360);
+			}
+		}
 		else {
 			this.applyStartEnd(el, s);
 		}
 		this.applyStroke(el, s);
 		this.applyFillMode(el, s);
+		const lockedEl = el.findFirstChildByName?.('locked') as any;
+		s.locked = lockedEl?.value === true || lockedEl?.attributes?.[0]?.value === 'yes'
+			|| lockedEl?.attributes?.[0]?.value === true;
 		this.applyLayer(el, s);
 		this.applyNetCode(el, s);
 		const u = this.uuidOf(el);
 		if (u) s.uuid = u;
-		board.add(s);
+		return s;
 	}
 
 	/** `gr_text` — standalone board-level text. */
@@ -578,6 +908,7 @@ export class BoardBuilder {
 		const at = xyOf(el.findFirstChildByName?.('at'));
 		if (at) { t.pos = new Vec2i(mmToIU(pcbIuScale, at.x), mmToIU(pcbIuScale, at.y)); t.rotationDeg = at.rotation ?? 0; }
 		this.applyFontEffects(el, t);
+		this.applyJustify(el.findFirstChildByName?.('effects'), t);
 		this.applyLayer(el, t);
 		if (el.findFirstChildByName?.('hide')) t.hidden = true;
 		const layerEl = el.findFirstChildByName?.('layer') as any;
@@ -606,6 +937,7 @@ export class BoardBuilder {
 				[number, number, number, number];
 		}
 		this.applyFontEffects(el, tb);
+		this.applyJustify(el.findFirstChildByName?.('effects'), tb);
 		this.applyStroke(el, tb);
 		this.applyLayer(el, tb);
 		const borderEl = el.findFirstChildByName?.('border') as any;
@@ -617,10 +949,113 @@ export class BoardBuilder {
 		board.add(tb);
 	}
 
+	/** `(table (column_count N)(layer ..)(border ..)(separators ..)
+	 *  (column_widths ..)(row_heights ..)(cells (table_cell ..)...))` — same
+	 *  grammar as the schematic side (see SchematicBuilder.parseTable's own
+	 *  doc comment) except cells are PCB_TEXTBOX-shaped (`start`/`end`, not
+	 *  `at`/`size`) and the table itself carries a board layer. Two real call
+	 *  sites, same as buildGroup()/buildDimensionItem(): board-root AND
+	 *  footprint-nested (confirmed in `embedded_table_rotated_legacy_v10.
+	 *  kicad_pcb`) — UNLIKE dimension, a footprint-nested table stores
+	 *  footprint-LOCAL coordinates (see Footprint.tables' own doc comment),
+	 *  same convention as every other fp graphic. Returns without adding to
+	 *  any parent. */
+	private buildTable(parent: EdaItem, el: KicadElement): BoardTable {
+		const t = new BoardTable(parent);
+		const ccEl = el.findFirstChildByName?.('column_count') as any;
+		const cc = ccEl?.value ?? ccEl?.attributes?.[0]?.value;
+		if (typeof cc === 'number') t.columnCount = Math.max(1, Math.round(cc));
+		const cwEl = el.findFirstChildByName?.('column_widths') as any;
+		t.columnWidths = (cwEl?.attributes ?? []).map((a: any) => mmToIU(pcbIuScale, Number(a.value) || 0));
+		const rhEl = el.findFirstChildByName?.('row_heights') as any;
+		t.rowHeights = (rhEl?.attributes ?? []).map((a: any) => mmToIU(pcbIuScale, Number(a.value) || 0));
+		this.applyLayer(el, t);
+		const boolAttr = (owner: any, name: string): boolean => {
+			const v = owner?.findFirstChildByName?.(name)?.attributes?.[0]?.value;
+			return v === true || v === 'yes';
+		};
+		const border = el.findFirstChildByName?.('border') as any;
+		if (border) {
+			t.borderExternal = boolAttr(border, 'external');
+			t.borderHeader = boolAttr(border, 'header');
+			const strokeEl = border.findFirstChildByName?.('stroke') as any;
+			if (strokeEl) {
+				const w = strokeEl.findFirstChildByName?.('width')?.value;
+				if (typeof w === 'number') t.borderStrokeWidth = mmToIU(pcbIuScale, w);
+				const ty = strokeEl.findFirstChildByName?.('type')?.attributes?.[0]?.value;
+				if (typeof ty === 'string') t.borderStrokeType = ty;
+			}
+		}
+		const separators = el.findFirstChildByName?.('separators') as any;
+		if (separators) {
+			t.separatorRows = boolAttr(separators, 'rows');
+			t.separatorCols = boolAttr(separators, 'cols');
+			const strokeEl = separators.findFirstChildByName?.('stroke') as any;
+			if (strokeEl) {
+				const w = strokeEl.findFirstChildByName?.('width')?.value;
+				if (typeof w === 'number') t.separatorStrokeWidth = mmToIU(pcbIuScale, w);
+				const ty = strokeEl.findFirstChildByName?.('type')?.attributes?.[0]?.value;
+				if (typeof ty === 'string') t.separatorStrokeType = ty;
+			}
+		}
+		const cellsEl = el.findFirstChildByName?.('cells');
+		for (const cellEl of (cellsEl?.children ?? []).filter(c => c.name === 'table_cell')) {
+			t.cells.push(this.buildTableCell(t, cellEl));
+		}
+		const u = this.uuidOf(el);
+		if (u) t.uuid = u;
+		return t;
+	}
+
+	private buildTableCell(table: BoardTable, el: KicadElement): BoardTableCell {
+		const c = new BoardTableCell(table);
+		const anyEl = el as any;
+		c.value = typeof anyEl.value === 'string' ? anyEl.value
+			: (typeof el.attributes?.[0]?.value === 'string' ? el.attributes[0]!.value as string : '');
+		const start = xyOf(el.findFirstChildByName?.('start'));
+		const end = xyOf(el.findFirstChildByName?.('end'));
+		if (start) c.start = new Vec2i(mmToIU(pcbIuScale, start.x), mmToIU(pcbIuScale, start.y));
+		if (end) c.end = new Vec2i(mmToIU(pcbIuScale, end.x), mmToIU(pcbIuScale, end.y));
+		const angleEl = el.findFirstChildByName?.('angle') as any;
+		if (angleEl) c.angleDeg = angleEl.value ?? angleEl.attributes?.[0]?.value ?? 0;
+		const spanEl = el.findFirstChildByName?.('span') as any;
+		if (spanEl) {
+			c.colSpan = Math.max(1, Number(spanEl.attributes?.[0]?.value) || 1);
+			c.rowSpan = Math.max(1, Number(spanEl.attributes?.[1]?.value) || 1);
+		}
+		const marginsEl = el.findFirstChildByName?.('margins') as any;
+		if (marginsEl) {
+			const m = marginsEl.attributes ?? [];
+			c.margins = [0, 1, 2, 3].map(i => typeof m[i]?.value === 'number' ? mmToIU(pcbIuScale, m[i].value as number) : 0) as
+				[number, number, number, number];
+		}
+		this.applyFontEffects(el, c);
+		this.applyJustify(el.findFirstChildByName?.('effects'), c);
+		this.applyStroke(el, c);
+		const borderEl = el.findFirstChildByName?.('border') as any;
+		if (borderEl) c.border = borderEl.value === true || borderEl.attributes?.[0]?.value === true || borderEl.attributes?.[0]?.value === 'yes';
+		const knockoutEl = el.findFirstChildByName?.('knockout') as any;
+		if (knockoutEl) c.knockout = knockoutEl.value === true || knockoutEl.attributes?.[0]?.value === true || knockoutEl.attributes?.[0]?.value === 'yes';
+		const u = this.uuidOf(el);
+		if (u) c.uuid = u;
+		return c;
+	}
+
 	/** `dimension` — ALIGNED/ORTHOGONAL/LEADER/CENTER/RADIAL. `format` is
 	 *  entirely omitted for a `center` dimension, matching the real file. */
 	private buildDimension(board: Board, el: KicadElement): void {
-		const d = new BoardDimension(board);
+		board.add(this.buildDimensionItem(board, el));
+	}
+
+	/** Shared core for board-root dimensions AND footprint-embedded ones —
+	 *  real KiCad parses both with the literal same function
+	 *  (`parseDIMENSION`), only the parent differs; both store absolute board
+	 *  coordinates (see Footprint.dimensions' own doc comment for why a
+	 *  footprint-embedded one is NOT footprint-local like other fp graphics),
+	 *  so no coordinate-frame handling differs between the two call sites
+	 *  either. Returns without adding to any parent. */
+	private buildDimensionItem(parent: EdaItem, el: KicadElement): BoardDimension {
+		const d = new BoardDimension(parent);
 		const typeEl = el.findFirstChildByName?.('type') as any;
 		const dt = typeEl?.attributes?.[0]?.value;
 		if (dt === 'aligned' || dt === 'orthogonal' || dt === 'leader' || dt === 'center' || dt === 'radial') {
@@ -698,9 +1133,12 @@ export class BoardBuilder {
 			if (thick) d.textFontThickness = mmToIU(pcbIuScale, thick.value ?? thick.attributes?.[0]?.value ?? 0.15);
 		}
 		this.applyLayer(el, d);
+		const lockedEl = el.findFirstChildByName?.('locked') as any;
+		d.locked = lockedEl?.value === true || lockedEl?.attributes?.[0]?.value === 'yes'
+			|| lockedEl?.attributes?.[0]?.value === true;
 		const u = this.uuidOf(el);
 		if (u) d.uuid = u;
-		board.add(d);
+		return d;
 	}
 
 	private applyStroke(el: KicadElement, target: { strokeWidth: number; strokeType: string }): void {
@@ -726,6 +1164,35 @@ export class BoardBuilder {
 		else target.fillMode = 'no';
 	}
 
+	/** `(effects (justify [left|right] [top|bottom]) ...)` — real KiCad omits
+	 *  either/both tokens when centered on that axis. Mirrors `buildFootprintGraphic`'s
+	 *  'fp_text' justify parsing (KicadElementJustify clears `.attributes`
+	 *  into typed `.horizontal`/`.vertical`, same gotcha as everywhere else
+	 *  this session) — shared here since `gr_text_box`/`fp_text_box` never
+	 *  read justify at all before this, always defaulting to center. */
+	private applyJustify(effects: KicadElement | undefined, target: { hJustify: -1 | 0 | 1; vJustify: -1 | 0 | 1; mirrored?: boolean }): void {
+		const justifyEl = effects?.findFirstChildByName?.('justify') as any;
+		if (!justifyEl) return;
+		// KicadElementJustify.afterParse() clears `.attributes` into typed
+		// `.horizontal`/`.vertical`/`.mirrored` (the LAST token, 'mirror', is
+		// popped off before the remaining 1-2 tokens are classified — a lone
+		// `(justify bottom)` is vertical-only, not mistaken for horizontal).
+		if (justifyEl.horizontal !== undefined || justifyEl.vertical !== undefined || justifyEl.mirrored !== undefined) {
+			if (justifyEl.horizontal === 'left') target.hJustify = -1;
+			else if (justifyEl.horizontal === 'right') target.hJustify = 1;
+			if (justifyEl.vertical === 'top') target.vJustify = -1;
+			else if (justifyEl.vertical === 'bottom') target.vJustify = 1;
+			if (justifyEl.mirrored === true && 'mirrored' in target) target.mirrored = true;
+			return;
+		}
+		const vals: unknown[] = (justifyEl.attributes ?? []).map((a: any) => a.value);
+		if (vals.includes('left')) target.hJustify = -1;
+		else if (vals.includes('right')) target.hJustify = 1;
+		if (vals.includes('top')) target.vJustify = -1;
+		else if (vals.includes('bottom')) target.vJustify = 1;
+		if (vals.includes('mirror') && 'mirrored' in target) target.mirrored = true;
+	}
+
 	private applyFontEffects(el: KicadElement, target: { fontSize: Vec2i; fontThickness: number; isBold: boolean; isItalic: boolean }): void {
 		const effects = el.findFirstChildByName?.('effects');
 		const font = effects?.findFirstChildByName?.('font');
@@ -737,8 +1204,8 @@ export class BoardBuilder {
 		}
 		const thick = font?.findFirstChildByName?.('thickness') as any;
 		if (thick) target.fontThickness = mmToIU(pcbIuScale, thick.value ?? thick.attributes?.[0]?.value ?? 0);
-		if (font?.findFirstChildByName?.('bold')?.value) target.isBold = true;
-		if (font?.findFirstChildByName?.('italic')?.value) target.isItalic = true;
+		if ((font?.findFirstChildByName?.('bold') as any)?.value) target.isBold = true;
+		if ((font?.findFirstChildByName?.('italic') as any)?.value) target.isItalic = true;
 	}
 
 	// --- helpers ---------------------------------------------------------------

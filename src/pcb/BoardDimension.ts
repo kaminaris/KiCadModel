@@ -50,6 +50,7 @@ export interface BoardDimensionStyle {
 }
 
 export class BoardDimension extends BoardItem {
+	locked = false;
 	dimType: BoardDimensionType = 'orthogonal';
 	points: [Vec2i, Vec2i] = [new Vec2i(0, 0), new Vec2i(0, 0)];
 	/** aligned/orthogonal only. */
@@ -76,6 +77,18 @@ export class BoardDimension extends BoardItem {
 	}
 
 	getUuid(): string { return this.uuid.asString(); }
+	override isLocked(): boolean { return this.locked; }
+	override setLocked(locked: boolean): void { this.locked = locked; }
+	override setLayer(layer: PcbLayerId | string): void {
+		if (typeof layer !== 'string') {
+			super.setLayer(layer);
+			return;
+		}
+		const board = this.parent as any;
+		const layerDef = [...(board?.designSettings?.layers?.values?.() ?? [])]
+			.find((candidate: any) => candidate.name === layer);
+		if (layerDef) super.setLayer(layerDef.number);
+	}
 	getBoundingBox(): Box2i { return Box2i.fromPoints(this.points); }
 	move(v: Vec2i): void {
 		this.points = [this.points[0].add(v), this.points[1].add(v)];
@@ -85,14 +98,54 @@ export class BoardDimension extends BoardItem {
 
 	// --- painter-compat accessors (mm) — matches buildDimension()'s reads --
 	getPoints(): { x: number; y: number }[] { return this.points.map(p => ({ x: MM(p.x), y: MM(p.y) })); }
+	setPoints(points: readonly { x: number; y: number }[]): void {
+		if (points.length >= 2) this.points = [
+			new Vec2i(Math.round(points[0]!.x * pcbIuScale.iuPerMM), Math.round(points[0]!.y * pcbIuScale.iuPerMM)),
+			new Vec2i(Math.round(points[1]!.x * pcbIuScale.iuPerMM), Math.round(points[1]!.y * pcbIuScale.iuPerMM))
+		];
+	}
 	getHeight(): number | undefined { return this.height !== undefined ? MM(this.height) : undefined; }
+	setHeight(heightMm: number): void { this.height = Math.round(heightMm * pcbIuScale.iuPerMM); }
 	getDimensionType(): string { return this.dimType; }
+	setDimensionType(type: BoardDimensionType): void { this.dimType = type; }
 	getOrientation(): number | undefined { return this.orientation; }
+	setOrientation(orientation: number): void { this.orientation = orientation; }
 	getLineThickness(): number { return MM(this.style.thickness); }
 	getArrowLength(): number { return MM(this.style.arrowLength); }
 	getArrowDirection(): 'outward' | 'inward' { return this.style.arrowDirection; }
 	getExtensionOffset(): number { return MM(this.style.extensionOffset); }
 	getExtensionHeight(): number { return MM(this.style.extensionHeight); }
+	private ensureFormat(): BoardDimensionFormat {
+		return this.format ??= { prefix: '', suffix: '', unitsMode: 'automatic', unitsFormat: 'bare_suffix', precision: 4, suppressZeroes: false };
+	}
+	getPrefix(): string { return this.ensureFormat().prefix; }
+	setPrefix(value: string): void { this.ensureFormat().prefix = value; }
+	getSuffix(): string { return this.ensureFormat().suffix; }
+	setSuffix(value: string): void { this.ensureFormat().suffix = value; }
+	getUnitsMode(): BoardDimensionUnitsMode { return this.ensureFormat().unitsMode; }
+	setUnitsMode(value: BoardDimensionUnitsMode): void { this.ensureFormat().unitsMode = value; }
+	getUnitsFormat(): BoardDimensionUnitsFormat { return this.ensureFormat().unitsFormat; }
+	setUnitsFormat(value: BoardDimensionUnitsFormat): void { this.ensureFormat().unitsFormat = value; }
+	getPrecision(): number { return this.ensureFormat().precision; }
+	setPrecision(value: number): void { this.ensureFormat().precision = value; }
+	getSuppressZeroes(): boolean { return this.ensureFormat().suppressZeroes; }
+	setSuppressZeroes(value: boolean): void { this.ensureFormat().suppressZeroes = value; }
+	getOverrideTextEnabled(): boolean { return this.ensureFormat().overrideText !== undefined; }
+	setOverrideTextEnabled(enabled: boolean): void {
+		const format = this.ensureFormat();
+		if (enabled) format.overrideText ??= '';
+		else delete format.overrideText;
+	}
+	getOverrideText(): string { return this.ensureFormat().overrideText ?? '' ; }
+	setOverrideText(value: string): void { this.ensureFormat().overrideText = value; }
+	setLineThickness(valueMm: number): void { this.style.thickness = Math.round(valueMm * pcbIuScale.iuPerMM); }
+	setArrowLength(valueMm: number): void { this.style.arrowLength = Math.round(valueMm * pcbIuScale.iuPerMM); }
+	setTextPositionMode(value: BoardDimensionTextPosition): void { this.style.textPositionMode = value; }
+	setArrowDirection(value: 'outward' | 'inward'): void { this.style.arrowDirection = value; }
+	setExtensionHeight(valueMm: number): void { this.style.extensionHeight = Math.round(valueMm * pcbIuScale.iuPerMM); }
+	setExtensionOffset(valueMm: number): void { this.style.extensionOffset = Math.round(valueMm * pcbIuScale.iuPerMM); }
+	getKeepTextAligned(): boolean { return this.style.keepTextAligned; }
+	setKeepTextAligned(value: boolean): void { this.style.keepTextAligned = value; }
 
 	/** Painter-compat shim for buildDimension()'s
 	 *  `findFirstChildByClass(getGrTextClass())` lookup — returns a
@@ -113,6 +166,7 @@ export class BoardDimension extends BoardItem {
 	clone(): BoardDimension {
 		const c = new BoardDimension(this.parent, this.uuid);
 		c.dimType = this.dimType;
+		c.locked = this.locked;
 		c.points = [this.points[0].clone(), this.points[1].clone()];
 		c.height = this.height; c.orientation = this.orientation; c.leaderLength = this.leaderLength;
 		c.format = this.format ? { ...this.format } : undefined;

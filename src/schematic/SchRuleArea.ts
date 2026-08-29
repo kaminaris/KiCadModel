@@ -30,6 +30,17 @@ export class SchRuleArea extends SchematicItem {
 	getPolyline(): SchShape { return this.polyline; }
 	getUuid(): string { return this.polyline.getUuid(); }
 	getBoundingBox(): Box2i { return this.polyline.getBoundingBox(); }
+	/** Setter parity for live editing (property panel's Rule Area attribute
+	 *  checkboxes — `KicadRenderSession.mutateElementByPaintId()`, which has
+	 *  no gate to widen, just needed these methods to exist). */
+	isDnp(): boolean { return this.dnp; }
+	setDnp(value: boolean): void { this.dnp = value; }
+	isExcludedFromSim(): boolean { return this.excludeFromSim; }
+	setExcludedFromSim(value: boolean): void { this.excludeFromSim = value; }
+	isInBom(): boolean { return this.inBom; }
+	setInBom(value: boolean): void { this.inBom = value; }
+	isOnBoard(): boolean { return this.onBoard; }
+	setOnBoard(value: boolean): void { this.onBoard = value; }
 
 	clone(): SchRuleArea {
 		const c = new SchRuleArea(this.parent, this.polyline.cloneItem());

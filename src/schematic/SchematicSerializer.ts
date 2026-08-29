@@ -9,19 +9,23 @@
 import { Schematic } from './Schematic';
 import { SchematicScreen } from './SchematicScreen';
 import { LibSymbol } from './LibSymbol';
-import { SchematicSymbol } from './SchematicSymbol';
-import { SchField, TextAttrs, SchTextJustify, SchTextVJustify } from './SchText';
+import { SchematicSymbol, transformRotation } from './SchematicSymbol';
+import { SchField } from './SchField';
+import { SchText } from './SchText';
+import { TextAttrs, SchTextJustify, SchTextVJustify } from './SchTextBase';
 import { SchPin, rotationDegOf } from './SchPin';
-import {
-	SchWire, SchBusEntry, SchLabel, SchGlobalLabel, SchHierLabel, SchJunction, SchNoConnect,
-	SchDirectiveLabel,
-} from './ConnectionItems';
+import { SchWire } from './SchWire';
+import { SchBusEntry } from './SchBusEntry';
+import { SchLabel, SchGlobalLabel, SchHierLabel, SchDirectiveLabel } from './SchLabel';
+import { SchJunction } from './SchJunction';
+import { SchNoConnect } from './SchNoConnect';
 import { SchShape, SchShapeType } from './SchShape';
 import { SchTextBox } from './SchTextBox';
 import { SchImage } from './SchImage';
 import { SchRuleArea } from './SchRuleArea';
 import { SchGroup } from './SchGroup';
-import { SchTable, SchTableCell } from './SchTable';
+import { SchTable } from './SchTable';
+import { SchTableCell } from './SchTableCell';
 import { SchematicSheet } from './SchematicSheet';
 import { iuToMM, schIuScale } from '../core/IuScale';
 import { SchLayerId, getCanonicalElectricalTypeName, graphicShapeToName } from './types';
@@ -77,20 +81,86 @@ export class SchematicSerializer {
 	}
 
 	private writeLibSymbol(sym: LibSymbol, L: string[]): void {
-		L.push(`\t\t(symbol "${ this.relax(sym.libId || sym.name) }"`);
+		// The OUTER symbol tag keeps its full "Library:Name" form (confirmed
+		// against a real file: `(symbol "power:GND" ...)`) — `relax()` (bare
+		// name only) is for the INNER per-unit sub-symbol wrappers below, a
+		// different, narrower purpose it was previously also wrongly applied
+		// here for, silently renaming every saved lib symbol's own identity
+		// (round-tripped `Power_Protection:ESD224DQA` back out as bare
+		// `ESD224DQA`, breaking any lookup keyed by the real Library:Name).
+		L.push(`\t\t(symbol "${ sym.libId || sym.name }"`);
 		L.push(`\t\t\t(in_bom ${ sym.inBom ? 'yes' : 'no' })`);
 		L.push(`\t\t\t(on_board ${ sym.onBoard ? 'yes' : 'no' })`);
 		if (sym.derivedFrom) L.push(`\t\t\t(extends "${ sym.derivedFrom }")`);
+		if (sym.pinNamesHidden || sym.pinNameOffset !== 0) {
+			L.push(`\t\t\t(pin_names`);
+			if (sym.pinNameOffset !== 0) L.push(`\t\t\t\t(offset ${ fmt(sym.pinNameOffset) })`);
+			if (sym.pinNamesHidden) L.push(`\t\t\t\t(hide yes)`);
+			L.push(`\t\t\t)`);
+		}
+		if (sym.pinNumbersHidden) L.push(`\t\t\t(pin_numbers (hide yes))`);
 		for (const f of sym.fields) {
 			this.writeField(f, L, 3);
 		}
-		for (const p of sym.pins) {
-			this.writePin(p, L);
+		// Real KiCad nests every pin/body-shape inside a per-(unit,bodyStyle)
+		// `(symbol "BareName_UNIT_BODYSTYLE" ...)` wrapper — confirmed even a
+		// single-unit power symbol does this (`power:GND`'s one polyline
+		// lives in `(symbol "GND_0_1" ...)`, its one pin in
+		// `(symbol "GND_1_1" ...)`). Writing them as direct children of the
+		// outer symbol (the old behavior) doesn't match the format real
+		// KiCad's own parser expects, and — worse — dropped every body shape
+		// entirely: `sym.bodyStyleDrawings` (alternate body styles) was never
+		// written at all. Pins have no bodyStyle concept of their own in the
+		// model (matches real KiCad — a pin is shared across body styles),
+		// so they're grouped under bodyStyle 1 (the file's own convention
+		// for the "only"/primary style, confirmed against the same fixture).
+		const bareName = this.relax(sym.libId || sym.name);
+		const groups = new Map<string, { unit: number; bodyStyle: number; pins: SchPin[]; shapes: SchShape[]; texts: SchText[] }>();
+		const groupFor = (unit: number, bodyStyle: number) => {
+			const key = `${ unit }_${ bodyStyle }`;
+			let g = groups.get(key);
+			if (!g) { g = { unit, bodyStyle, pins: [], shapes: [], texts: [] }; groups.set(key, g); }
+			return g;
+		};
+		for (const p of sym.pins) groupFor(p.unit || 0, 1).pins.push(p);
+		for (const d of sym.drawings) groupFor(d.unit || 0, d.bodyStyle || 0).shapes.push(d);
+		for (const [bodyStyle, list] of sym.bodyStyleDrawings) {
+			for (const d of list) groupFor(d.unit || 0, bodyStyle).shapes.push(d);
 		}
-		for (const d of sym.drawings) {
-			this.writeShape(d, L, 3);
+		for (const t of sym.bodyText) groupFor(t.unit || 0, t.bodyStyle || 0).texts.push(t);
+		for (const [bodyStyle, list] of sym.bodyStyleText) {
+			for (const t of list) groupFor(t.unit || 0, bodyStyle).texts.push(t);
+		}
+		const sortedKeys = [...groups.keys()].sort((a, b) => {
+			const [au, ab] = a.split('_').map(Number);
+			const [bu, bb] = b.split('_').map(Number);
+			return (au as number) - (bu as number) || (ab as number) - (bb as number);
+		});
+		for (const key of sortedKeys) {
+			const g = groups.get(key)!;
+			L.push(`\t\t\t(symbol "${ bareName }_${ g.unit }_${ g.bodyStyle }"`);
+			for (const p of g.pins) this.writePin(p, L, 4);
+			for (const d of g.shapes) this.writeShape(d, L, 4);
+			for (const t of g.texts) this.writeSymbolBodyText(t, L, 4);
+			L.push('\t\t\t)');
 		}
 		L.push('\t\t)');
+	}
+
+	/** `(text "value" (at X Y ANGLE) (effects (font (size W H) [bold][italic])))`
+	 *  — a symbol BODY text graphic (gate markings, pin-count labels). Same
+	 *  grammar as SCH_TEXT reused for this purpose in real KiCad (confirmed
+	 *  against `sch_io_kicad_sexpr_parser.cpp`'s `parseSymbolText()`); no
+	 *  uuid (matches the same simplification already accepted for pins/
+	 *  shapes here — real KiCad regenerates one on open). */
+	private writeSymbolBodyText(t: SchText, L: string[], indent: number): void {
+		const pad = '\t'.repeat(indent);
+		L.push(`${ pad }(text ${ quote(t.getText()) }`);
+		L.push(`${ pad }\t(at ${ fmt(MM(t.getPos().x)) } ${ fmt(MM(t.getPos().y)) } ${ fmt(t.text.rotation ?? 0) })`);
+		L.push(`${ pad }\t(effects`);
+		L.push(`${ pad }\t\t(font (size ${ fmt(MM(t.text.size.x)) } ${ fmt(MM(t.text.size.y)) })${ t.text.isBold ? ' (bold yes)' : '' }${ t.text.isItalic ? ' (italic yes)' : '' })`);
+		L.push(`${ pad }\t)`);
+		L.push(`${ pad })`);
 	}
 
 	/** `(pin <electricalType> <shape> (at x y rot) (length L) [hide]
@@ -103,7 +173,7 @@ export class SchematicSerializer {
 		const pad = '\t'.repeat(indent);
 		const rot = rotationDegOf(p.getPinOrientation());
 		L.push(`${ pad }(pin ${ p.getTypeString() } ${ graphicShapeToName(p.shape) }`);
-		L.push(`${ pad }\t(at ${ fmt(MM(p.pos.x)) } ${ fmt(MM(p.pos.y)) } ${ rot })`);
+		L.push(`${ pad }\t(at ${ fmt(MM(p.getPos().x)) } ${ fmt(MM(p.getPos().y)) } ${ rot })`);
 		L.push(`${ pad }\t(length ${ fmt(MM(p.length || 0)) })`);
 		if (p.hidden) L.push(`${ pad }\thide`);
 		L.push(`${ pad }\t(name "${ escapeName(p.name) }")`);
@@ -162,8 +232,14 @@ export class SchematicSerializer {
 	private writeField(f: SchField, L: string[], indent: number): void {
 		const pad = '\t'.repeat(indent);
 		L.push(`${ pad }(property "${ escapeName(f.getName()) }" "${ f.text.text.replace(/"/g,'\\"') }"`);
-		L.push(`${ pad }\t(at ${ fmt(MM(f.pos.x)) } ${ fmt(MM(f.pos.y)) } 0)`);
+		L.push(`${ pad }\t(at ${ fmt(MM(f.getPos().x)) } ${ fmt(MM(f.getPos().y)) } 0)`);
 		L.push(`${ pad }\t(show_name ${ f.getName() ? 'yes' : 'no' })`);
+		// `(hide yes)` is a direct child of `(property ...)`, a SIBLING of
+		// `(effects ...)` — same nesting level the parser fix above now
+		// reads from. Previously never written at all, so a field correctly
+		// parsed as hidden lost that status the moment it was saved and
+		// reopened (it always round-tripped back as visible).
+		if (!f.text.isVisible) L.push(`${ pad }\t(hide yes)`);
 		L.push(`${ pad }\t(effects`);
 		L.push(`${ pad }\t\t(font`);
 		L.push(`${ pad }\t\t\t(size ${ fmt(MM(f.text.size.x)) } ${ fmt(MM(f.text.size.y)) })`);
@@ -181,9 +257,18 @@ export class SchematicSerializer {
 			} else if (item instanceof SchWire) {
 				this.writeWire(item, L);
 			} else if (item instanceof SchJunction) {
-				L.push('\t(junction'); L.push(`\t\t(at ${ fmt(MM(item.pos.x)) } ${ fmt(MM(item.pos.y)) })`); L.push('\t)');
+				const jc = item.colorOverride ?? { r: 0, g: 0, b: 0, a: 0 };
+				L.push('\t(junction');
+				L.push(`\t\t(at ${ fmt(MM(item.getPos().x)) } ${ fmt(MM(item.getPos().y)) })`);
+				L.push(`\t\t(diameter ${ fmt(MM(item.diameter)) })`);
+				L.push(`\t\t(color ${ jc.r } ${ jc.g } ${ jc.b } ${ fmt(jc.a) })`);
+				L.push(`\t\t(uuid "${ item.uuid.asString() }")`);
+				L.push('\t)');
 			} else if (item instanceof SchNoConnect) {
-				L.push('\t(no_connect'); L.push(`\t\t(at ${ fmt(MM(item.pos.x)) } ${ fmt(MM(item.pos.y)) })`); L.push('\t)');
+				L.push('\t(no_connect');
+				L.push(`\t\t(at ${ fmt(MM(item.getPos().x)) } ${ fmt(MM(item.getPos().y)) })`);
+				L.push(`\t\t(uuid "${ item.uuid.asString() }")`);
+				L.push('\t)');
 			} else if (item instanceof SchGlobalLabel) {
 				this.writeLabel('global_label', item, L);
 			} else if (item instanceof SchLabel) {
@@ -216,7 +301,7 @@ export class SchematicSerializer {
 		L.push('\t(netclass_flag ""');
 		L.push(`\t\t(length ${ fmt(flag.getPinLength()) })`);
 		L.push(`\t\t(shape ${ flag.shape })`);
-		L.push(`\t\t(at ${ fmt(MM(flag.pos.x)) } ${ fmt(MM(flag.pos.y)) } ${ flag.rotationDeg || 0 })`);
+		L.push(`\t\t(at ${ fmt(MM(flag.getPos().x)) } ${ fmt(MM(flag.getPos().y)) } ${ flag.rotationDeg || 0 })`);
 		L.push('\t\t(effects');
 		L.push('\t\t\t(font');
 		L.push(`\t\t\t\t(size ${ fmt(MM(flag.text.size.x)) } ${ fmt(MM(flag.text.size.y)) })`);
@@ -267,7 +352,7 @@ export class SchematicSerializer {
 	private writeTableCell(c: SchTableCell, L: string[]): void {
 		L.push(`\t\t\t(table_cell ${ quote(c.getText()) }`);
 		L.push('\t\t\t\t(exclude_from_sim no)');
-		L.push(`\t\t\t\t(at ${ fmt(MM(c.pos.x)) } ${ fmt(MM(c.pos.y)) } ${ fmt(c.text.rotation || 0) })`);
+		L.push(`\t\t\t\t(at ${ fmt(MM(c.getPos().x)) } ${ fmt(MM(c.getPos().y)) } ${ fmt(c.text.rotation || 0) })`);
 		L.push(`\t\t\t\t(size ${ fmt(MM(c.size.x)) } ${ fmt(MM(c.size.y)) })`);
 		L.push(`\t\t\t\t(margins ${ c.margins.map(m => fmt(MM(m))).join(' ') })`);
 		L.push(`\t\t\t\t(span ${ c.colSpan } ${ c.rowSpan })`);
@@ -298,13 +383,18 @@ export class SchematicSerializer {
 
 	private writeSheet(sheet: SchematicSheet, L: string[]): void {
 		L.push('\t(sheet');
-		L.push(`\t\t(at ${ fmt(MM(sheet.pos.x)) } ${ fmt(MM(sheet.pos.y)) })`);
+		L.push(`\t\t(at ${ fmt(MM(sheet.getPos().x)) } ${ fmt(MM(sheet.getPos().y)) })`);
 		L.push(`\t\t(size ${ fmt(MM(sheet.size.x)) } ${ fmt(MM(sheet.size.y)) })`);
 		L.push(`\t\t(uuid "${ sheet.uuid.asString() }")`);
 		for (const f of sheet.fields) this.writeField(f, L, 2);
 		for (const p of sheet.pins) {
-			L.push(`\t\t(pin ${ quote(p.getText()) } ${ p.type || 'passive' }`);
-			L.push(`\t\t\t(at ${ fmt(MM(p.pos.x)) } ${ fmt(MM(p.pos.y)) } ${ p.rotationDeg || 0 })`);
+			L.push(`\t\t(pin ${ quote(p.getText()) } ${ p.shape || 'passive' }`);
+			L.push(`\t\t\t(at ${ fmt(MM(p.getPos().x)) } ${ fmt(MM(p.getPos().y)) } ${ p.rotationDeg || 0 })`);
+			if (p.hJustify !== 'middle' || p.vJustify !== 'middle') {
+				const h = p.hJustify !== 'middle' ? ` ${ p.hJustify }` : '';
+				const v = p.vJustify !== 'middle' ? ` ${ p.vJustify }` : '';
+				L.push(`\t\t\t(effects (justify${ h }${ v }))`);
+			}
 			L.push(`\t\t\t(uuid "${ p.uuid.asString() }")`);
 			L.push('\t\t)');
 		}
@@ -313,7 +403,7 @@ export class SchematicSerializer {
 
 	private writeTextBox(tb: SchTextBox, L: string[]): void {
 		L.push(`\t(text_box ${ quote(tb.getText()) }`);
-		L.push(`\t\t(at ${ fmt(MM(tb.pos.x)) } ${ fmt(MM(tb.pos.y)) } ${ fmt(tb.text.rotation || 0) })`);
+		L.push(`\t\t(at ${ fmt(MM(tb.getPos().x)) } ${ fmt(MM(tb.getPos().y)) } ${ fmt(tb.text.rotation || 0) })`);
 		L.push(`\t\t(size ${ fmt(MM(tb.size.x)) } ${ fmt(MM(tb.size.y)) })`);
 		L.push('\t\t(stroke');
 		L.push(`\t\t\t(width ${ fmt(MM(tb.strokeWidth || 0)) })`);
@@ -348,7 +438,7 @@ export class SchematicSerializer {
 
 	private writeImage(img: SchImage, L: string[]): void {
 		L.push('\t(image');
-		L.push(`\t\t(at ${ fmt(MM(img.pos.x)) } ${ fmt(MM(img.pos.y)) })`);
+		L.push(`\t\t(at ${ fmt(MM(img.getPos().x)) } ${ fmt(MM(img.getPos().y)) })`);
 		if (img.scale !== 1) L.push(`\t\t(scale ${ fmt(img.scale) })`);
 		L.push(`\t\t(uuid "${ img.uuid.asString() }")`);
 		const base64 = btoa(img.data);
@@ -368,8 +458,9 @@ export class SchematicSerializer {
 	private writePlacedSymbol(s: SchematicSymbol, L: string[]): void {
 		L.push('\t(symbol');
 		L.push(`\t\t(lib_id "${ escapeName(s.libId) }")`);
-		L.push(`\t\t(at ${ fmt(MM(s.pos.x)) } ${ fmt(MM(s.pos.y)) } ${ rotOf(s.transform) })`);
+		L.push(`\t\t(at ${ fmt(MM(s.getPos().x)) } ${ fmt(MM(s.getPos().y)) } ${ transformRotation(s.transform) })`);
 		L.push(`\t\t(unit ${ s.activeUnit || 1 })`);
+		L.push(`\t\t(uuid "${ s.uuid.asString() }")`);
 		if (s.instances.length) {
 			L.push('\t\t(instances');
 			const proj = s.instances[0]!.projectName || 'Default';
@@ -399,7 +490,11 @@ export class SchematicSerializer {
 		}
 		L.push(`\t\t\t${ row.join(' ') }`);
 		L.push('\t\t)');
-		L.push('\t\t(stroke'); L.push('\t\t\t(width 0)'); L.push('\t\t\t(type default)'); L.push('\t\t)');
+		L.push('\t\t(stroke');
+		L.push(`\t\t\t(width ${ fmt(MM(w.strokeWidth || 0)) })`);
+		L.push(`\t\t\t(type ${ w.strokeType || 'default' })`);
+		L.push('\t\t)');
+		L.push(`\t\t(uuid "${ w.uuid.asString() }")`);
 		L.push('\t)');
 	}
 
@@ -416,8 +511,9 @@ export class SchematicSerializer {
 		L.push(`\t(${ kind } ${ quote(label.getText()) }`);
 		const shp = (label as SchGlobalLabel).shape;
 		if (kind === 'global_label' && shp && shp !== 'input') L.push(`\t\t(shape ${ shp })`);
-		L.push(`\t\t(at ${ fmt(MM(label.pos.x)) } ${ fmt(MM(label.pos.y)) } ${ label.rotationDeg || 0 })`);
+		L.push(`\t\t(at ${ fmt(MM(label.getPos().x)) } ${ fmt(MM(label.getPos().y)) } ${ label.rotationDeg || 0 })`);
 		L.push('\t\t(effects'); L.push('\t\t\t(font'); L.push(`\t\t\t\t(size ${ fmt(MM(label.text.size.x)) } ${ fmt(MM(label.text.size.y)) })`); L.push('\t\t\t)'); L.push('\t\t)');
+		L.push(`\t\t(uuid "${ label.uuid.asString() }")`);
 		L.push('\t)');
 	}
 
@@ -436,14 +532,6 @@ function shapeName(s: SchShape): string {
 		case SchShapeType.BEZIER: return 'bezier';
 		default: return 'polyline'; // SEGMENT/POLY — no distinct root-level "line" tag found in real files.
 	}
-}
-
-function rotOf(t: { a: number; b: number; c: number; d: number }): number {
-	if (t.a === 1 && t.b === 0 && t.c === 0 && t.d === 1) return 0;
-	const cos = t.a, sin = t.b === 0 && t.c === 0 ? 0 : t.b;
-	let deg = Math.round((Math.atan2(sin, cos) * 180) / Math.PI);
-	if (deg < 0) deg += 360;
-	return deg;
 }
 
 function escapeName(s: string): string {

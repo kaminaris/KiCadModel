@@ -17,6 +17,15 @@ export interface SheetInstance {
 	pageNumber: string;
 }
 
+/** `(bus_alias "NAME" (members "A" "B" ...))` — port of eeschema's
+ *  `BUS_ALIAS` (bus_alias.h): a project-wide named group of net names a
+ *  `{NAME}` bus-group label expands to, resolved by
+ *  `SchConnection.configureFromLabel()` via a `BusAliasResolver`. */
+export interface BusAlias {
+	name: string;
+	members: string[];
+}
+
 /** Page (paper) settings — mirrors PAGE_INFO essentials (mm/Name). */
 export class PageInfo {
 	widthMm = 297;
@@ -52,6 +61,8 @@ export class SchematicScreen extends EdaItem {
 	isDirty = false;
 	/** Local library symbols embedded in this screen (in `lib_symbols`). */
 	localSymbols = new Map<string, import('./LibSymbol').LibSymbol>();
+	/** `(bus_alias ...)` declarations on this screen (SCH_SCREEN::m_aliases). */
+	busAliases: BusAlias[] = [];
 
 	constructor(parent: EdaItem | null = null, uuid?: KicadUuid) {
 		super(SCH_SCREEN_T, parent, uuid);
@@ -79,5 +90,19 @@ export class SchematicScreen extends EdaItem {
 	clear(): void {
 		this.items = [];
 		this.localSymbols.clear();
+	}
+
+	clone(): SchematicScreen {
+		const c = new SchematicScreen(this.parent, this.uuid);
+		c.items = this.items.map(i => i.clone() as SchematicItem);
+		c.symbolInstances = new Map(
+			[...this.symbolInstances].map(([k, v]) => [k, v.map(e => ({ ...e }))]));
+		c.sheetInstances = new Map(this.sheetInstances);
+		c.page = { ...this.page };
+		c.titleBlock = { ...this.titleBlock, comments: new Map(this.titleBlock.comments) };
+		c.isDirty = this.isDirty;
+		c.localSymbols = new Map(this.localSymbols);
+		c.busAliases = this.busAliases.map(a => ({ name: a.name, members: [...a.members] }));
+		return c;
 	}
 }

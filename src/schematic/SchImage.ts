@@ -13,6 +13,7 @@
 import { SchematicItem } from './SchematicItem';
 import { SCH_BITMAP_T } from '../core/types';
 import { Box2i } from '../core/Box2i';
+import { Vec2i } from '../core/Vec2i';
 import { SchLayerId } from './types';
 import { iuToMM, mmToIU, schIuScale } from '../core/IuScale';
 
@@ -76,10 +77,22 @@ export class SchImage extends SchematicItem {
 		return new Box2i(this.pos.x - w / 2, this.pos.y - h / 2, w, h);
 	}
 
+	/** AST tag-name compatibility — see SchShape.name's own doc comment
+	 *  (`resizeElementBoundsById` checks `el.name === 'image'`). */
+	readonly name = 'image';
+
 	// --- painter-compat accessors --------------------------------------------
 	getData(): string { return this.data; }
 	getScale(): number { return this.scale; }
+	/** Setter parity for live editing (image resize-by-corner-handle:
+	 *  `el.setScale(...)`). */
+	setScale(s: number): void { this.scale = s; }
 	getOrigin(): { x: number; y: number } { return { x: MM(this.pos.x), y: MM(this.pos.y) }; }
+	/** Setter parity for live editing (translateElementGeometry's generic
+	 *  getOrigin/setOrigin drag path, and the resize handlers' recenter
+	 *  step). Third (rotation) arg accepted but ignored — a bitmap image has
+	 *  no orientation concept, matching getOrigin()'s own 2-field return. */
+	setOrigin(x: number, y: number, _rotation?: number): void { this.pos = new Vec2i(IU(x), IU(y)); }
 	getUuid(): string { return this.uuid.asString(); }
 
 	clone(): SchImage {

@@ -5,8 +5,13 @@
  */
 import { PcbLayerId } from '../core/types';
 import { LayerSet } from './LayerSet';
+import { BoardStackup } from './BoardStackup';
+import { Vec2i } from '../core/Vec2i';
+import { pcbIuScale, mmToIU } from '../core/IuScale';
 
-export const enum LAYER_T {
+const IU = (mm: number) => mmToIU(pcbIuScale, mm);
+
+export enum LAYER_T {
 	UNDEFINED = -1,
 	SIGNAL,
 	POWER,
@@ -29,12 +34,6 @@ export interface LayerDef {
 	opposite: number;
 }
 
-export class BoardStackup {
-	boardThickness: number = 0; // IU (copper+dielectric total)
-	/** physical stackup layers (copper + dielectric), in order. */
-	physicalLayers: { type: 'copper' | 'dielectric'; name: string; thickness: number }[] = [];
-}
-
 export class BoardDesignSettings {
 	/** layer definitions keyed by layer id. */
 	layers: Map<PcbLayerId, LayerDef> = new Map();
@@ -45,7 +44,8 @@ export class BoardDesignSettings {
 	defaultNetClassName = 'Default';
 	/** default clearance / track widths (in IU) — the pre-CL board rules. */
 	trackClearance: number = 0;
-	trackMinWidth: number = 0;
+	/** overall min track width (BOARD_DESIGN_SETTINGS::m_TrackMinWidth). */
+	trackMinWidth = IU(0.2);
 	viaDiameter: number = 0;
 	viaDrill: number = 0;
 	uviaDiameter: number = 0;
@@ -54,6 +54,46 @@ export class BoardDesignSettings {
 	copperEdgeClearance: number = 0;
 	/** board thickness (KiCad's GetBoardThickness()). */
 	boardThickness: number = 0;
+	/** Editor origins persisted in `(setup ...)`, in PCB internal units. */
+	gridOrigin = new Vec2i(0, 0);
+	auxOrigin = new Vec2i(0, 0);
+
+	// --- DRC defaults (BOARD_DESIGN_SETTINGS m_Min*/m_*Min* fields) ---------
+	// Real KiCad only ever persists these in the LEGACY `(defaults ...)`
+	// block (`PCB_IO_KICAD_SEXPR_PARSER::parseDefaults()`) — the modern
+	// writer never emits it, and modern boards get these from the PROJECT
+	// file's design-rule settings instead (same "moved out of the .kicad_pcb
+	// file" pattern confirmed for `(bus_alias ...)` on the schematic side).
+	// No `.kicad_pro` parser exists in this app, so — matching what real
+	// KiCad itself does for a `.kicad_pcb` with no project loaded — these
+	// stay at KiCad's own hardcoded defaults (`DEFAULT_MINCLEARANCE` etc.,
+	// board_design_settings.h) rather than being read from anywhere.
+	/** overall min clearance (BOARD_DESIGN_SETTINGS::m_MinClearance). */
+	minClearance = IU(0.0);
+	/** overall min connection width (m_MinConn). */
+	minConn = IU(0.0);
+	/** min width of the via copper annular ring (m_ViasMinAnnularWidth). */
+	viasMinAnnularWidth = IU((0.5 - 0.3) / 2);
+	/** min via (not micro-via) diameter (m_ViasMinSize). */
+	viasMinSize = IU(0.5);
+	/** min through-hole (not micro-via) drill diameter (m_MinThroughDrill). */
+	minThroughDrill = IU(0.3);
+	/** min micro-via diameter (m_MicroViasMinSize). */
+	microViasMinSize = IU(0.2);
+	/** min micro-via drill diameter (m_MicroViasMinDrill). */
+	microViasMinDrill = IU(0.1);
+	/** hole-to-copper clearance (m_HoleClearance). */
+	holeClearance = IU(0.25);
+	/** min web thickness between two drilled holes (m_HoleToHoleMin). */
+	holeToHoleMin = IU(0.25);
+	/** min distance between two silkscreen items (m_SilkClearance). */
+	silkClearance = IU(0.0);
+	/** min resolved thermal-spoke count before a pad is "starved" (m_MinResolvedSpokes). */
+	minResolvedSpokes = 2;
+	/** min silkscreen text height (m_MinSilkTextHeight). */
+	minSilkTextHeight = IU(1.0 * 0.8);
+	/** min silkscreen text stroke thickness (m_MinSilkTextThickness). */
+	minSilkTextThickness = IU(0.1 * 0.8);
 
 	addLayer(layer: LayerDef): void {
 		this.layers.set(layer.number, layer);

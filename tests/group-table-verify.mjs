@@ -8,7 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSchematic, serializeSchematic } from '@kicad-model/src/schematic/sch_io';
 import { SchGroup } from '@kicad-model/src/schematic/SchGroup';
-import { SchTable, SchTableCell } from '@kicad-model/src/schematic/SchTable';
+import { SchTable } from '@kicad-model/src/schematic/SchTable';
+import { SchTableCell } from '@kicad-model/src/schematic/SchTableCell';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 let failures = 0;

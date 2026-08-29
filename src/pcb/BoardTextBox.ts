@@ -25,13 +25,14 @@ export class BoardTextBox extends BoardItem {
 	isItalic = false;
 	hJustify: -1 | 0 | 1 = 0;
 	vJustify: -1 | 0 | 1 = 0;
+	mirrored = false;
 	strokeWidth = 0; // IU
 	strokeType = 'default';
 	border = true;
 	knockout = false;
 
-	constructor(parent: EdaItem | null = null, uuid?: KicadUuid) {
-		super(KicadT.PCB_TEXTBOX_T, parent, PcbLayerId.F_SilkS, uuid);
+	constructor(parent: EdaItem | null = null, uuid?: KicadUuid, type: KicadT = KicadT.PCB_TEXTBOX_T) {
+		super(type, parent, PcbLayerId.F_SilkS, uuid);
 	}
 
 	getUuid(): string { return this.uuid.asString(); }
@@ -66,6 +67,7 @@ export class BoardTextBox extends BoardItem {
 		c.fontSize = this.fontSize.clone(); c.fontThickness = this.fontThickness;
 		c.isBold = this.isBold; c.isItalic = this.isItalic;
 		c.hJustify = this.hJustify; c.vJustify = this.vJustify;
+		c.mirrored = this.mirrored;
 		c.strokeWidth = this.strokeWidth; c.strokeType = this.strokeType;
 		c.border = this.border; c.knockout = this.knockout;
 		c.setLayer(this.getLayerId());

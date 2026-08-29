@@ -33,13 +33,7 @@ registerDefaultKicadClasses();
 	check('gr_rect: 15', rects.length === 15, rects.length);
 	check('gr_poly: 16', polys.length === 16, polys.length);
 	// 110 root-level dimensions, not 113 — 3 more are embedded INSIDE a
-	// footprint body (nested at depth 2, sibling to that footprint's own
-	// fp_line/fp_circle/fp_text). Footprint-body graphics (fp_line/fp_rect/
-	// fp_circle/fp_arc/fp_poly/fp_curve/fp_text/fp_text_box, and by
-	// extension a footprint-embedded dimension) aren't ported to the model
-	// yet — same pre-existing, already-documented gap as Board.ts's own
-	// "Graphics/texts/dimensions aren't full model items yet" note — out of
-	// scope for this (root/board-level) pass.
+	// footprint body (see the footprint-dimensions block below).
 	check('dimension: 110 at board root', dims.length === 110, dims.length);
 	const alignedCount = dims.filter(d => d.dimType === 'aligned').length;
 	const orthoCount = dims.filter(d => d.dimType === 'orthogonal').length;
@@ -76,6 +70,60 @@ registerDefaultKicadClasses();
 		&& dims2.filter(d => d.dimType === 'orthogonal').length === 93);
 }
 
+// --- 1b) GigaMicroEPCV2.kicad_pcb: footprint-embedded dimensions (3, absolute board coords)
+{
+	const file = 'C:/Projects/Personal/GigaMicroEPCV2/GigaMicroEPCV2.kicad_pcb';
+	const text = fs.readFileSync(file, 'utf8');
+	const board = parseBoard(text);
+	const fpDims = board.footprints.flatMap(fp => fp.dimensions.map(d => ({ fp, d })));
+	check('footprint-embedded dimension: 3 total', fpDims.length === 3, fpDims.length);
+	for (const { d } of fpDims) {
+		check(`footprint dimension ${ d.uuid.asString() }: type orthogonal`, d.dimType === 'orthogonal', d.dimType);
+		// Real file coords are board-scale (100+ mm), NOT small footprint-
+		// local offsets near 0,0 like that footprint's own fp_line/fp_circle
+		// — confirms these are stored absolute, unlike every other fp
+		// graphic (see Footprint.dimensions' own doc comment).
+		const p0 = d.getPoints()[0];
+		check(`footprint dimension ${ d.uuid.asString() }: absolute board-scale coords`, p0.x > 50 && p0.y > 50, p0);
+	}
+
+	// render smoke test — footprint-embedded dimensions must paint too, with
+	// NO footprint-transform applied to their (already-absolute) points.
+	const painter = new BoardPainter();
+	const scene = painter.buildFromModel(board);
+	let fpDimItems = 0;
+	const fpDimUuids = new Set(fpDims.map(({ d }) => d.uuid.asString()));
+	for (const bucket of scene.layerBuckets.values()) {
+		for (const it of bucket) {
+			if (it.element instanceof BoardDimension && fpDimUuids.has(it.element.uuid.asString())) fpDimItems++;
+		}
+	}
+	check('render: footprint-embedded dimensions produce paint items', fpDimItems > 0, fpDimItems);
+	// Position sanity: the painted item's world bbox should land near the
+	// dimension's own real board-scale points, not near the origin (which
+	// is what a wrongly-double-applied footprintMatrix transform would do).
+	let positionOk = true;
+	for (const bucket of scene.layerBuckets.values()) {
+		for (const it of bucket) {
+			if (it.element instanceof BoardDimension && fpDimUuids.has(it.element.uuid.asString())) {
+				const cx = it.bbox.x + it.bbox.w / 2, cy = it.bbox.y + it.bbox.h / 2;
+				if (cx < 50 || cy < 50) positionOk = false;
+			}
+		}
+	}
+	check('render: footprint-embedded dimension paint items land at board-scale position (not origin)', positionOk);
+
+	// round-trip.
+	const reText = serializeBoard(board);
+	const board2 = parseBoard(reText);
+	const fpDims2 = board2.footprints.flatMap(fp => fp.dimensions);
+	check('round-trip: footprint-embedded dimension count preserved', fpDims2.length === 3, fpDims2.length);
+	const orig = fpDims.map(({ d }) => `${ d.uuid.asString() }:${ d.points[0].x },${ d.points[0].y }`).sort();
+	const round = fpDims2.map(d => `${ d.uuid.asString() }:${ d.points[0].x },${ d.points[0].y }`).sort();
+	check('round-trip: footprint-embedded dimension points preserved exactly', JSON.stringify(orig) === JSON.stringify(round),
+		{ orig, round });
+}
+
 // --- 2) api_kitchen_sink.kicad_pcb: circle/arc/curve/text_box + all 5 dimension types
 {
 	const file = 'C:/Projects/Personal/KiOnline/apps/kicad/qa/data/pcbnew/api_kitchen_sink.kicad_pcb';
@@ -102,6 +150,19 @@ registerDefaultKicadClasses();
 	check('text_box: bold parsed', tb && tb.isBold === true, tb?.isBold);
 	check('text_box: border/knockout parsed', tb && tb.border === true && tb.knockout === false,
 		tb ? { border: tb.border, knockout: tb.knockout } : 'none');
+	// Real file has `(justify top)` — vertical-only, no horizontal token.
+	// hJustify/vJustify existed on BoardTextBox but were never actually
+	// parsed anywhere before this pass (always silently 0/center).
+	check('text_box: justify "top" parsed (vJustify=-1, hJustify unset)', tb && tb.vJustify === -1 && tb.hJustify === 0,
+		tb ? { hJustify: tb.hJustify, vJustify: tb.vJustify } : 'none');
+
+	// gr_text "Text!" has `(justify left bottom mirror)` — exercises all
+	// three axes (BoardText.hJustify/vJustify/mirrored had the exact same
+	// "field exists, never parsed" gap as BoardTextBox above).
+	const textItems = board.drawings.filter(g => g.constructor?.name === 'BoardText');
+	const gt = textItems.find(t => t.value === 'Text!');
+	check('gr_text: justify "left bottom mirror" parsed', gt && gt.hJustify === -1 && gt.vJustify === 1 && gt.mirrored === true,
+		gt ? { hJustify: gt.hJustify, vJustify: gt.vJustify, mirrored: gt.mirrored } : 'none');
 
 	const leader = dims.find(d => d.dimType === 'leader');
 	check('leader dimension: override_value text', leader && leader.format?.overrideText === 'Leader', leader?.format);
@@ -131,6 +192,12 @@ registerDefaultKicadClasses();
 	}
 	const leader2 = dims2.find(d => d.dimType === 'leader');
 	check('round-trip: leader override_value preserved', leader2?.format?.overrideText === 'Leader', leader2?.format);
+	const tb2 = board2.drawings.filter(g => g instanceof BoardTextBox)[0];
+	check('round-trip: text_box justify preserved', tb2 && tb2.vJustify === -1 && tb2.hJustify === 0,
+		tb2 ? { hJustify: tb2.hJustify, vJustify: tb2.vJustify } : 'none');
+	const gt2 = board2.drawings.filter(g => g.constructor?.name === 'BoardText').find(t => t.value === 'Text!');
+	check('round-trip: gr_text justify+mirror preserved', gt2 && gt2.hJustify === -1 && gt2.vJustify === 1 && gt2.mirrored === true,
+		gt2 ? { hJustify: gt2.hJustify, vJustify: gt2.vJustify, mirrored: gt2.mirrored } : 'none');
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${ failures } CHECK(S) FAILED`);

@@ -11,6 +11,7 @@ import { SchematicItem } from './SchematicItem';
 import { SCH_PIN_T } from '../core/types';
 import { Vec2i } from '../core/Vec2i';
 import { Box2i } from '../core/Box2i';
+import { iuToMM, mmToIU, schIuScale } from '../core/IuScale';
 import {
 	ElectricalPinType, GraphicPinShape, PinOrientation,
 	getCanonicalElectricalTypeName, electricalTypeFromName,
@@ -35,7 +36,11 @@ export class SchPin extends SchematicItem {
 	/** Alternate names (named like `A1=/RESET`), split on `/`. */
 	alts: PinAlt[] = [];
 	orientation: PinOrientation = PinOrientation.PIN_RIGHT;
-	type: ElectricalPinType = ElectricalPinType.PT_UNSPECIFIED;
+	/** Named `electricalType`, not `type` — `type` is already the EdaItem
+	 *  kind discriminator (`KicadT`, e.g. `SCH_PIN_T`); shadowing it with an
+	 *  incompatible enum broke every subclass's structural compatibility
+	 *  with `EdaItem`. */
+	electricalType: ElectricalPinType = ElectricalPinType.PT_UNSPECIFIED;
 	shape: GraphicPinShape = GraphicPinShape.LINE;
 	length = 0; // IU
 	nameTextSize = 0; // IU
@@ -55,19 +60,52 @@ export class SchPin extends SchematicItem {
 	setPosition(p: Vec2i): void { this.pos = p.clone(); }
 
 	// --- painter-compat accessors (mm, mirrors kicad-io SCH_PIN) ------------
+	// Schematic IU is 1e4 per mm (SCH_IU_PER_MM), NOT the PCB scale (1e6) —
+	// these previously hardcoded `/ 1e6`, rendering every model-path pin's
+	// world position and length 100x too small (crushed near the symbol's
+	// own origin instead of extending out to the pin's real hot point).
+	// Confirmed via a Phase 0 shadow-render diff of a real schematic: model
+	// pin endpoints landed nowhere near their matching wire endpoints
+	// (e.g. `10795,7239` vs the correct `1079500,723900`), producing 74
+	// spurious "dangling" flags where the AST path (correct scale) found 0.
 	getOrigin(): { x: number; y: number; rotation: number } {
-		return { x: this.pos.x / 1e6, y: this.pos.y / 1e6, rotation: rotationDegOf(this.orientation) };
+		return { x: iuToMM(schIuScale, this.pos.x), y: iuToMM(schIuScale, this.pos.y), rotation: rotationDegOf(this.orientation) };
 	}
-	getLength(): number { return this.length / 1e6; }
+	/** Setter parity for getOrigin() above — every other model item already
+	 *  has this pair (moveSymbolByRef's applySymbolOriginDelta,
+	 *  translateElementGeometry, rotateElementGeometry, etc. all dispatch
+	 *  through a generic getOrigin()/setOrigin() fallback branch); SchPin
+	 *  was missing the setter half entirely, silently making every one of
+	 *  those generic dispatchers fail (return false) against a model pin —
+	 *  found via Phase 4 pass 6's symbol-body-item shadow-verify, which is
+	 *  the first thing to actually rotate/mirror a model pin. `rotation`
+	 *  quantizes to the nearest orientation the same way the AST path's own
+	 *  file `(at x y ANGLE)` always does (only 0/90/180/270 are meaningful
+	 *  pin orientations). */
+	setOrigin(x: number, y: number, rotation?: number): void {
+		this.pos = new Vec2i(mmToIU(schIuScale, x), mmToIU(schIuScale, y));
+		if (rotation !== undefined) {
+			this.orientation = orientationFromRotationDeg(rotation);
+		}
+	}
+	getLength(): number { return iuToMM(schIuScale, this.length); }
 	getName(): string { return this.name; }
 	getNumber(): string { return this.number; }
-	getTypeStringLocal(): string { return getCanonicalElectricalTypeName(this.type); }
+	/** Painter-compat combined accessor — `buildPin()` reads `{name, number}`
+	 *  via a single `getPin()` call (mirroring kicad-io's `KicadElementPin.
+	 *  getPin()`), not the separate `getName()`/`getNumber()` above. Missing
+	 *  this meant `typeof pin.getPin === 'function'` was always false for a
+	 *  model pin, silently falling back to `{name: '', number: ''}` — every
+	 *  pin rendered its stem/shape correctly (a separate accessor path) but
+	 *  never its name/number text label, on every symbol, on the model path. */
+	getPin(): { name: string; number: string } { return { name: this.name, number: this.number }; }
+	getTypeStringLocal(): string { return getCanonicalElectricalTypeName(this.electricalType); }
 	getShapeStringLocal(): string { return graphicShapeToName(this.shape); }
 	getPinOrientation(): PinOrientation { return this.orientation; }
 	getUuid(): string { return this.uuid.asString(); }
 	/** Painter's pin decoration info: { electricalType, shape } by name. */
 	getType(): { electricalType: string; shape: string } {
-		return { electricalType: getCanonicalElectricalTypeName(this.type), shape: graphicShapeToName(this.shape) };
+		return { electricalType: getCanonicalElectricalTypeName(this.electricalType), shape: graphicShapeToName(this.shape) };
 	}
 
 	getBoundingBox(): Box2i {
@@ -81,11 +119,11 @@ export class SchPin extends SchematicItem {
 	getShapeString(): string { return graphicShapeToName(this.shape); }
 	setShapeFromString(s: string): void { this.shape = graphicShapeFromName(s); }
 
-	getTypeString(): string { return getCanonicalElectricalTypeName(this.type); }
-	setTypeFromString(s: string): void { this.type = electricalTypeFromName(s); }
+	getTypeString(): string { return getCanonicalElectricalTypeName(this.electricalType); }
+	setTypeFromString(s: string): void { this.electricalType = electricalTypeFromName(s); }
 
 	/** Pin electrical type serialized as the `(type "name")` attr. */
-	getElectricalTypeString(): string { return getCanonicalElectricalTypeName(this.type); }
+	getElectricalTypeString(): string { return getCanonicalElectricalTypeName(this.electricalType); }
 
 	isHidden(): boolean { return this.hidden; }
 	isVisible(): boolean { return !this.hidden; }
@@ -100,7 +138,7 @@ export class SchPin extends SchematicItem {
 		p.number = this.number;
 		p.alts = this.alts.map(a => ({ ...a }));
 		p.orientation = this.orientation;
-		p.type = this.type;
+		p.electricalType = this.electricalType;
 		p.shape = this.shape;
 		p.length = this.length;
 		p.nameTextSize = this.nameTextSize;

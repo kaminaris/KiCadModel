@@ -8,6 +8,7 @@
 import { PcbLayerId } from '../core/types';
 import { Vec2i } from '../core/Vec2i';
 import { LayerSet } from './LayerSet';
+import { BoardShape } from './BoardShape';
 
 export const enum PAD_SHAPE {
 	CIRCLE = 0,
@@ -101,6 +102,18 @@ export class Padstack {
 
 	anchorRoundRectRadiusRatio = 0;
 
+	/** CUSTOM shape only — `(options (clearance ...)(anchor ...))` +
+	 *  `(primitives ...)` (KiCad's `PAD::GetPrimitives`/`m_customShapeInZoneOpt`).
+	 *  ALL_LAYERS only (the rarer per-copper-layer padstack primitives form
+	 *  isn't ported). */
+	customShapeInZoneOpt: CUSTOM_SHAPE_ZONE_MODE = CUSTOM_SHAPE_ZONE_MODE.OUTLINE;
+	/** `(anchor circle|rect)` — the CUSTOM pad's hit-test fallback shape
+	 *  (KiCad's `GetAnchorPadShape()`), distinct from `anchorShape` above
+	 *  (which is this codebase's per-layer-default PAD_SHAPE, i.e. `custom`
+	 *  itself for a custom pad — NOT the same concept despite the name). */
+	customAnchorShape: PAD_SHAPE = PAD_SHAPE.CIRCLE;
+	primitives: BoardShape[] = [];
+
 	/** Shape for a layer (KiCad's Shape(aLayer)). */
 	shape(layer: PcbLayerId): PAD_SHAPE {
 		return this.getLayerInfo(layer).shape;
@@ -120,5 +133,24 @@ export class Padstack {
 	layerSet(): LayerSet {
 		if (this.layers.size > 0) return LayerSet.fromList([...this.layers.keys()]);
 		return LayerSet.fromList([PcbLayerId.F_Cu, PcbLayerId.B_Cu]);
+	}
+
+	clone(): Padstack {
+		const c = new Padstack();
+		c.anchorSize = this.anchorSize.clone();
+		c.anchorShape = this.anchorShape;
+		c.anchorOffset = this.anchorOffset.clone();
+		c.anchorRoundRectRadiusRatio = this.anchorRoundRectRadiusRatio;
+		c.customShapeInZoneOpt = this.customShapeInZoneOpt;
+		c.customAnchorShape = this.customAnchorShape;
+		c.primitives = this.primitives.map(p => p.clone());
+		for (const [layer, info] of this.layers) {
+			c.layers.set(layer, {
+				shape: info.shape, size: info.size.clone(), offset: info.offset.clone(),
+				delta: info.delta.clone(), radiusRatio: info.radiusRatio, shockleyRadius: info.shockleyRadius,
+				chamferWidthRatio: info.chamferWidthRatio, chamferPositions: info.chamferPositions, custom: info.custom,
+			});
+		}
+		return c;
 	}
 }

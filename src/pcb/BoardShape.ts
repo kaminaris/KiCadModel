@@ -31,6 +31,12 @@ export enum BoardShapeType {
 	ARC = 3,
 	POLY = 4,
 	BEZIER = 5,
+	/** `gr_ellipse`/`fp_ellipse` — real KiCad's `SHAPE_T::ELLIPSE` (pcbnew's
+	 *  own PCB_SHAPE also unifies this into one class, same as every other
+	 *  shape kind here). */
+	ELLIPSE = 6,
+	/** `gr_ellipse_arc`/`fp_ellipse_arc` — `SHAPE_T::ELLIPSE_ARC`. */
+	ELLIPSE_ARC = 7,
 }
 
 /** `WithGrShapeFillNet.GrShapeFillMode` parity. */
@@ -46,9 +52,24 @@ export class BoardShape extends BoardConnectedItem {
 	strokeWidth = 0; // IU
 	strokeType = 'default';
 	fillMode: BoardFillMode = 'no';
+	locked = false;
 	/** `(radius ...)` on a gr_rect — rounded-corner radius, absolute mm, only
 	 *  written when > 0. */
 	cornerRadius = 0; // IU
+	/** ELLIPSE/ELLIPSE_ARC only — real KiCad's GetLibraryEllipseCenter/
+	 *  MajorRadius/MinorRadius/Rotation/StartAngle/EndAngle. `start`/`end`
+	 *  above are unused for this shapeKind. */
+	ellipseCenter = new Vec2i(0, 0);
+	ellipseMajorRadius = 0; // IU
+	ellipseMinorRadius = 0; // IU
+	ellipseRotationDeg = 0;
+	ellipseStartAngleDeg = 0;
+	ellipseEndAngleDeg = 360;
+	/** Real KiCad's `PCB_SHAPE::SetIsProxyItem()` — marks a SEGMENT/RECTANGLE
+	 *  pad-primitive as a UI-only helper item (thermal-spoke direction vector
+	 *  / custom-pad number-box), written as `gr_vector`/`gr_bbox` instead of
+	 *  `gr_line`/`gr_rect`. Only meaningful inside `Padstack.primitives`. */
+	isProxyItem = false;
 
 	constructor(parent: EdaItem | null = null, uuid?: KicadUuid) {
 		super(KicadT.PCB_SHAPE_T, parent, PcbLayerId.F_SilkS, uuid);
@@ -96,6 +117,8 @@ export class BoardShape extends BoardConnectedItem {
 		return undefined;
 	}
 	getFillMode(): BoardFillMode { return this.fillMode; }
+	isLocked(): boolean { return this.locked; }
+	setLocked(locked: boolean): void { this.locked = locked; }
 
 	/** Center/radius/sweep-angle form of an ARC (start/mid/end 3-point fit —
 	 *  same math as the schematic side's SchShape.getArcCenterRadiusAngles). */
@@ -121,13 +144,23 @@ export class BoardShape extends BoardConnectedItem {
 		return { centerX, centerY, radius, startAngle, endAngle };
 	}
 
+	// --- painter-compat accessors (mm) — ELLIPSE/ELLIPSE_ARC ----------------
+	getEllipseCenter(): { x: number; y: number } { return { x: MM(this.ellipseCenter.x), y: MM(this.ellipseCenter.y) }; }
+	getEllipseMajorRadius(): number { return MM(this.ellipseMajorRadius); }
+	getEllipseMinorRadius(): number { return MM(this.ellipseMinorRadius); }
+
 	clone(): BoardShape {
 		const c = new BoardShape(this.parent, this.uuid);
 		c.shapeKind = this.shapeKind;
 		c.start = this.start.clone(); c.end = this.end.clone(); c.mid = this.mid.clone();
 		c.points = this.points.map(p => p.clone());
 		c.strokeWidth = this.strokeWidth; c.strokeType = this.strokeType;
-		c.fillMode = this.fillMode; c.cornerRadius = this.cornerRadius;
+		c.fillMode = this.fillMode; c.locked = this.locked; c.cornerRadius = this.cornerRadius;
+		c.ellipseCenter = this.ellipseCenter.clone();
+		c.ellipseMajorRadius = this.ellipseMajorRadius; c.ellipseMinorRadius = this.ellipseMinorRadius;
+		c.ellipseRotationDeg = this.ellipseRotationDeg;
+		c.ellipseStartAngleDeg = this.ellipseStartAngleDeg; c.ellipseEndAngleDeg = this.ellipseEndAngleDeg;
+		c.isProxyItem = this.isProxyItem;
 		c.setLayer(this.getLayerId());
 		c.setNet(this.getNet());
 		return c;

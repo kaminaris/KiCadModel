@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { parseSchematic, serializeSchematic } from '@kicad-model/src/schematic/sch_io';
 import { SchTextBox } from '@kicad-model/src/schematic/SchTextBox';
 import { SchImage } from '@kicad-model/src/schematic/SchImage';
-import { SchWire, SchBusEntry } from '@kicad-model/src/schematic/ConnectionItems';
+import { SchWire } from '@kicad-model/src/schematic/SchWire';
+import { SchBusEntry } from '@kicad-model/src/schematic/SchBusEntry';
 import { SchematicPainter } from '@kicad-render/paint/SchematicPainter';
 import { registerDefaultKicadClasses } from '@kicad-render/RegisterDefaultClasses';
 

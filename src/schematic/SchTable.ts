@@ -1,47 +1,18 @@
 /*
- * SCH_TABLE / SCH_TABLECELL — port of eeschema/sch_table.h / sch_tablecell.h
- * (KiCad 8+ root-level table, model/file-format state). Parse+serialize only
- * for now (no project sheet uses tables, and the AST-shaped painter's
- * buildTable() is dense enough — border/separator strokes, per-cell margins/
- * span/fill, row/col text-var expansion — that a model render path is left
- * as a follow-up rather than risking the verified AST path via a rushed
- * shim); this at least keeps tables from being silently dropped on save.
+ * SCH_TABLE — port of eeschema/sch_table.h (KiCad 8+ root-level table,
+ * model/file-format state). Parse+serialize+model-render (buildTable()'s
+ * border/separator strokes, per-cell margins/span/fill, ROW/COL/ADDR
+ * text-var expansion all reused via an AST-shaped shim — see
+ * SchematicPainter.ts's wrapSchTableForPaint()).
  *
  * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
  * GPL-2.0-or-later.
  */
 import { SchematicItem } from './SchematicItem';
-import { SchTextBase } from './SchText';
-import { SCH_TABLE_T, SCH_TABLECELL_T } from '../core/types';
-import { Vec2i } from '../core/Vec2i';
+import { SchTableCell } from './SchTableCell';
+import { SCH_TABLE_T } from '../core/types';
 import { Box2i } from '../core/Box2i';
 import { SchLayerId } from './types';
-import { iuToMM, schIuScale } from '../core/IuScale';
-import { SchFillType, SchRgba } from './SchColor';
-
-const MM = (iu: number) => iuToMM(schIuScale, iu);
-
-export class SchTableCell extends SchTextBase {
-	size = new Vec2i(0, 0); // IU
-	margins: [number, number, number, number] = [0, 0, 0, 0]; // IU (left, right, top, bottom)
-	colSpan = 1;
-	rowSpan = 1;
-	fillType: SchFillType = 'none';
-	fillColor?: SchRgba;
-	strokeWidth = 0;
-	strokeType = 'default';
-
-	constructor(parent: import('../core/EdaItem').EdaItem | null = null, uuid?: import('../core/KicadUuid').KicadUuid) {
-		super(SCH_TABLECELL_T, parent, undefined, uuid);
-		this.layer = SchLayerId.LAYER_NOTES;
-	}
-
-	getBoundingBox(): Box2i { return new Box2i(this.pos.x, this.pos.y, this.size.x, this.size.y); }
-
-	getSize(): { width: number; height: number } { return { width: MM(this.size.x), height: MM(this.size.y) }; }
-	getMarginsMM(): number[] { return this.margins.map(MM); }
-	getFill(): SchFillType { return this.fillType; }
-}
 
 export class SchTable extends SchematicItem {
 	columnCount = 1;
@@ -67,5 +38,26 @@ export class SchTable extends SchematicItem {
 		let box = this.cells[0]!.getBoundingBox().clone();
 		for (const c of this.cells.slice(1)) box = box.merge(c.getBoundingBox());
 		return box;
+	}
+
+	clone(): SchTable {
+		const c = new SchTable(this.parent, this.uuid);
+		c.columnCount = this.columnCount;
+		c.columnWidths = [...this.columnWidths];
+		c.rowHeights = [...this.rowHeights];
+		c.borderExternal = this.borderExternal;
+		c.borderHeader = this.borderHeader;
+		c.borderStrokeWidth = this.borderStrokeWidth;
+		c.borderStrokeType = this.borderStrokeType;
+		c.separatorRows = this.separatorRows;
+		c.separatorCols = this.separatorCols;
+		c.separatorStrokeWidth = this.separatorStrokeWidth;
+		c.separatorStrokeType = this.separatorStrokeType;
+		c.cells = this.cells.map(cell => { const nc = cell.clone(); nc.parent = c; return nc; });
+		c.pos = this.pos.clone();
+		c.layer = this.layer;
+		c.unit = this.unit;
+		c.bodyStyle = this.bodyStyle;
+		return c;
 	}
 }

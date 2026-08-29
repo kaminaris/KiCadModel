@@ -11,7 +11,7 @@ import { Vec2i } from '../core/Vec2i';
 import { Box2i } from '../core/Box2i';
 import { LayerSet } from './LayerSet';
 import { EdaItem } from '../core/EdaItem';
-import { iuToMM, pcbIuScale } from '../core/IuScale';
+import { iuToMM, mmToIU, pcbIuScale } from '../core/IuScale';
 import { layerNameFromId } from './layerNames';
 
 export class Pad extends BoardConnectedItem {
@@ -60,7 +60,10 @@ export class Pad extends BoardConnectedItem {
 		return this.padstack.anchorShape;
 	}
 
-	getSize(): Vec2i {
+	/** Anchor size in IU as a `Vec2i` — distinct from the painter-compat
+	 *  `getSize()` below (mm, `{width, height}`); two methods can't share
+	 *  the name with different signatures. */
+	getSizeVec(): Vec2i {
 		return new Vec2i(this.padstack.anchorSize.x, this.padstack.anchorSize.y);
 	}
 
@@ -79,7 +82,7 @@ export class Pad extends BoardConnectedItem {
 	/** Pad bounding box in board space (approx. by size at position). */
 	getBoundingBox(): Box2i {
 		const pos = this.getPosition();
-		const s = this.getSize();
+		const s = this.getSizeVec();
 		const hw = Math.round(s.x / 2);
 		const hh = Math.round(s.y / 2);
 		return new Box2i(pos.x - hw, pos.y - hh, s.x, s.y);
@@ -114,10 +117,13 @@ export class Pad extends BoardConnectedItem {
 	clone(): Pad {
 		const p = new Pad(this.number, this.parent, this.uuid);
 		p.attribute = this.attribute;
+		p.padstack = this.padstack.clone();
 		p.pos0 = this.pos0.clone();
 		p.offsetPos = this.offsetPos.clone();
 		p.orientationDegrees = this.orientationDegrees;
 		p.padToDieLength = this.padToDieLength;
+		p.drillSize = this.drillSize.clone();
+		p.drillShape = this.drillShape;
 		p.zoneConnectionOverride = this.zoneConnectionOverride;
 		p.localClearanceOverride = this.localClearanceOverride;
 		p.setNet(this.getNet());
@@ -140,6 +146,10 @@ export class Pad extends BoardConnectedItem {
 	/** Footprint-local origin in mm (mirror of kicad-io `getOrigin()`). */
 	getOrigin(): { x: number; y: number; rotation: number } {
 		return { x: iuToMM(pcbIuScale, this.pos0.x), y: iuToMM(pcbIuScale, this.pos0.y), rotation: this.orientationDegrees };
+	}
+	setOrigin(x: number, y: number, rotation = this.orientationDegrees): void {
+		this.pos0 = new Vec2i(mmToIU(pcbIuScale, x), mmToIU(pcbIuScale, y));
+		this.orientationDegrees = rotation;
 	}
 
 	/** Pad size in mm (mirror of kicad-io `getSize()`). */

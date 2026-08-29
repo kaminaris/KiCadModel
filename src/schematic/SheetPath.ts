@@ -51,4 +51,20 @@ export class SchematicSheetPath {
 		const last = this.path[this.path.length - 1];
 		return last?.sheetUuid;
 	}
+
+	/** Port of `SCH_SHEET_PATH::PathHumanReadable()` (partial: name-based
+	 *  form only, `aStopAtSheetName`/`aStripTrailingSeparator` args not
+	 *  needed by any current caller) — the "/Sheet1/SubSheet/" prefix used
+	 *  to disambiguate local nets across hierarchy. Root path is "/". */
+	pathHumanReadable(): string {
+		if (this.path.length === 0) {
+			return '/';
+		}
+		return `/${ this.path.map(s => s.sheetName).join('/') }/`;
+	}
+
+	/** Port of `SCH_SHEET_PATH::operator==` (path-identity by uuid chain). */
+	equals(other: SchematicSheetPath): boolean {
+		return this.pathAsString() === other.pathAsString();
+	}
 }

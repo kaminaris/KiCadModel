@@ -13,7 +13,9 @@ import { Vec2i } from '../core/Vec2i';
 import { Box2i } from '../core/Box2i';
 import { SchPin } from './SchPin';
 import { SchShape } from './SchShape';
-import { SchField, TextAttrs } from './SchText';
+import { SchField } from './SchField';
+import { SchText } from './SchText';
+import { TextAttrs } from './SchTextBase';
 import { KicadUuid } from '../core/KicadUuid';
 
 /**
@@ -49,6 +51,12 @@ export class LibSymbol extends EdaItem {
 	drawings: SchShape[] = [];
 	/** Body style -> shapes map (drawings grouped by body style). */
 	bodyStyleDrawings = new Map<number, SchShape[]>();
+	/** Symbol-body TEXT graphics (KiCad reuses SCH_TEXT for these — gate
+	 *  markings like "&"/"≥1", pin-count labels, etc. — NOT the Reference/
+	 *  Value/Footprint/Datasheet property fields, which are `fields` above).
+	 *  Same bodyStyle-0-default / per-alternate-style split as drawings. */
+	bodyText: SchText[] = [];
+	bodyStyleText = new Map<number, SchText[]>();
 
 	/** True if this is a derived (child) symbol inheriting from `derivedFrom`. */
 	derivedFrom: string | null = null;
@@ -56,6 +64,10 @@ export class LibSymbol extends EdaItem {
 	/** Pin maps: only names present here override footprint pad names. */
 	pinMaps = new Map<string, string>();
 	associatedFootprints: string[] = [];
+	/** Library-symbol display settings (`pin_names`/`pin_numbers`). */
+	pinNumbersHidden = false;
+	pinNamesHidden = false;
+	pinNameOffset = 0;
 
 	/** Pin number -> the pin(s) with that number (populated for lookup). */
 	private pinNumberIndex = new Map<string, SchPin[]>();
@@ -68,6 +80,17 @@ export class LibSymbol extends EdaItem {
 	isDerived(): boolean { return this.derivedFrom !== null; }
 
 	getPinCount(): number { return this.pins.length; }
+	getFPFilters(): string[] { return [...this.associatedFootprints]; }
+	arePinNumbersHidden(): boolean { return this.pinNumbersHidden; }
+	arePinNameLabelsHidden(): boolean { return this.pinNamesHidden; }
+	togglePinNumbers(visible: boolean): this { this.pinNumbersHidden = !visible; return this; }
+	togglePinNames(visible: boolean, offsetMm?: number): this {
+		this.pinNamesHidden = !visible;
+		if (offsetMm !== undefined) this.pinNameOffset = offsetMm;
+		return this;
+	}
+	setPinNameOffset(offsetMm: number): this { this.pinNameOffset = offsetMm; return this; }
+	getPinNameOffset(): number { return this.pinNameOffset; }
 
 	/** All pins of a given unit (0 = any). */
 	getUnitPins(unit: number): SchPin[] {
@@ -123,10 +146,15 @@ export class LibSymbol extends EdaItem {
 		s.onBoard = this.onBoard;
 		s.inPosFiles = this.inPosFiles;
 		s.duplicatePinNumbersAreJumpers = this.duplicatePinNumbersAreJumpers;
+		s.pinNumbersHidden = this.pinNumbersHidden;
+		s.pinNamesHidden = this.pinNamesHidden;
+		s.pinNameOffset = this.pinNameOffset;
 		s.pins = this.pins.map(p => p.clone());
 		s.fields = this.fields.map(f => cloneField(f, s));
 		s.drawings = this.drawings;
 		s.bodyStyleDrawings = new Map([...this.bodyStyleDrawings].map(([k, v]) => [k, v]));
+		s.bodyText = this.bodyText;
+		s.bodyStyleText = new Map([...this.bodyStyleText].map(([k, v]) => [k, v]));
 		s.derivedFrom = this.derivedFrom;
 		s.pinMaps = new Map(this.pinMaps);
 		s.associatedFootprints = [...this.associatedFootprints];
@@ -138,7 +166,7 @@ function cloneField(f: SchField, parent: EdaItem): SchField {
 	const n = new SchField(parent, f.fieldId, f.uuid);
 	n.name = f.name;
 	n.text = f.text.cloneText() as TextAttrs;
-	n.pos = f.pos.clone();
+	n.setPosition(f.getPosition());
 	n.offset = f.offset.clone();
 	return n;
 }

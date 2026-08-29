@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { parseSchematic, serializeSchematic } from '@kicad-model/src/schematic/sch_io';
 import { SchShape, SchShapeType } from '@kicad-model/src/schematic/SchShape';
 import { SchRuleArea } from '@kicad-model/src/schematic/SchRuleArea';
-import { SchDirectiveLabel } from '@kicad-model/src/schematic/ConnectionItems';
+import { SchDirectiveLabel } from '@kicad-model/src/schematic/SchLabel';
 import { SchematicSheet } from '@kicad-model/src/schematic/SchematicSheet';
 import { SchematicPainter } from '@kicad-render/paint/SchematicPainter';
 import { registerDefaultKicadClasses } from '@kicad-render/RegisterDefaultClasses';

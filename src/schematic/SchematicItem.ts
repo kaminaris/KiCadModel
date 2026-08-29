@@ -20,7 +20,7 @@ export abstract class SchematicItem extends EdaItem {
 	bodyStyle: number;
 	protected pos: Vec2i;
 
-	constructor(type: KicadT, parent: EdaItem | null = null, layer = SchLayerId.LAYER_SYMBOLS,
+	constructor(type: KicadT, parent: EdaItem | null = null, layer = SchLayerId.LAYER_DEVICE,
 		unit = 0, bodyStyle = 0, uuid?: import('../core/KicadUuid').KicadUuid) {
 		super(type, parent, uuid);
 		this.layer = layer;
@@ -63,9 +63,12 @@ export abstract class SchematicItem extends EdaItem {
 	/** True for pins (SCH_PIN_T). */
 	isPin(): boolean { return this.type === SCH_PIN_T; }
 
-	/** Move by delta (KiCad SCH_ITEM::Move). */
+	/** Move by delta (KiCad SCH_ITEM::Move). `Vec2i` is immutable ("All
+	 *  operations that return a vector are pure" — its own doc comment), so
+	 *  `.add()` must be reassigned, not called as a bare statement — same
+	 *  bug (and same fix) as SchShape.setPosition(). */
 	move(delta: Vec2i): void {
-		this.pos.add(delta);
+		this.pos = this.pos.add(delta);
 	}
 
 	rotate(center: Vec2i, angle45deg: number): void {
